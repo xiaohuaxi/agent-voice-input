@@ -2257,6 +2257,15 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
                     w2 = ref._worker
                     self.assertIsNotNone(w2)
                     assert w2 is not None
+                    pid2 = w2.proc.pid
+                    self.assertNotEqual(pid2, w1.proc.pid)
+                    pid2_rpcs = [
+                        ev["method"]
+                        for ev in _read_jsonl_events(log_path)
+                        if ev.get("event") == "rpc" and ev.get("pid") == pid2
+                    ]
+                    self.assertIn("session/new", pid2_rpcs)
+                    self.assertNotIn("session/resume", pid2_rpcs)
                     target_fd2 = w2.stdin_fd
                     entered_first_byte = threading.Event()
                     injected_700 = [False]
@@ -2302,11 +2311,23 @@ class TestWindowsM3RefinersEndToEnd(unittest.TestCase):
                     self.assertEqual(st.conversation_id, "")
                     self.assertEqual(st.turn_count, 0)
 
-                    # Subsequent turn seamlessly starts a fresh cold session
+                    # Subsequent turn seamlessly starts a fresh cold session with ZERO session/resume on new PID
                     r3 = ref.refine("第四句新会话", session_key="agy-p14-cid", fallback_context="seed ctx")
                     self.assertEqual(r3.used_fallback, "")
                     self.assertTrue(st.conversation_id)
                     self.assertEqual(st.turn_count, 1)
+                    w3 = ref._worker
+                    self.assertIsNotNone(w3)
+                    assert w3 is not None
+                    pid3 = w3.proc.pid
+                    self.assertNotIn(pid3, (w1.proc.pid, pid2))
+                    pid3_rpcs = [
+                        ev["method"]
+                        for ev in _read_jsonl_events(log_path)
+                        if ev.get("event") == "rpc" and ev.get("pid") == pid3
+                    ]
+                    self.assertIn("session/new", pid3_rpcs)
+                    self.assertNotIn("session/resume", pid3_rpcs)
                 finally:
                     ref.close()
 

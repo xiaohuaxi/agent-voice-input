@@ -167,6 +167,7 @@ if ($LASTEXITCODE -eq 0) { agent-voice-input start }
 - **无作者服务器、无后台上报**：在本机完成录音、静音裁剪与上下文选取，再直连你配置的模型或订阅提供商（Apache-2.0 开源）。
 - **默认关闭录音与全量转录归档；通用模式最近 4 万字口述历史默认开启**：日志、`status` 与 `diag.jsonl` 均做凭据脱敏，绝不写口述原文、上下文或热词。`[archive]`（`save_transcripts` / `save_audio` 录音与全量转录归档）仍**默认关闭**；仅进入处理管线后失败或管线内取消的有效录音会以 `0600` 暂存 `failed/`（24h 恢复期内最多 10 条）供 `retry`（录音期间主动取消直接丢弃）；运行中的守护进程另外仅在内存中保留最近 5 条已完成交付的 `copy-last` 环形缓冲（单条上限 `256 KiB`、含密整条拦截、进程退出即清、绝不落盘），用于找回模拟快捷键漏贴或贴出旧剪贴板的文本。在日常非编码应用（`general` 模式）下，`[refiner.general_history]`（最近 4 万字滚动口述历史）**默认开启**且默认持久化（`persist = "always"`），仅存于本机 `0700`/`0600` 的 `~/.agent-voice-input/general/history.json`、受 `.gitignore` 拦截、按接收方指纹隔离，写入前经 `redact_secrets` 整条拦截含密条目，绝不上传至任何作者服务器（仅在 `general` 模式送往你配置的二阶段精修渠道，或在 `codex-cli` 原生音频单跳冷启首轮注入、续轮复用线程缓存、含密输出立即弃置并退订 `:audio` 线程；Gemini 等其余单跳渠道仍完全不接收个人历史）；可随时在配置中一行设为 `enabled = false` 彻底关闭，或设 `persist = "off"` 改为纯内存模式。
 - **最小权限上下文读取**：在受支持的编码窗口读取前台窗口元数据、相关对话片段、只读 `git status` 与工作区文件名，绝不读 VS Code/Cursor `state.vscdb` 或浏览器/聊天正文 DOM（Claude 桌面版仅读顶层路由 URL 与窗口标题）。远端 SSH 上下文**仅对白名单主机启用**，复用本机既有 SSH 认证且不存远端凭据。
+- **`agy` 每实例独立临时存储**：显式启用 `[refiner] provider = "agy"`（需 `agy >= 1.6.7`）时，每个实例在私有临时目录中隔离运行（不继承全局 `~/.gemini/config/{settings,hooks,mcp_config}.json`），支持会话热/冷清理并在退出时整目录清除；绝不自动删改原 `~/.gemini/antigravity-cli/` 历史数据（从旧版升级如需清理历史 `avi-refiner` 会话，可先运行 `agy conversations clean --agent avi-refiner --dry-run` 预览，确认后再去掉 `--dry-run` 手动清理）。
 
 ## 常用命令与文档索引
 

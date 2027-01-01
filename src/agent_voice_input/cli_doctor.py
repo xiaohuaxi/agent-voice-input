@@ -1936,7 +1936,8 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
             st.ref_ping_needed = True
             st.emit(
                 f"[refiner]   OK agy (model={st.eff_ref_model}, api={eff_ref_api}, "
-                f"effort={eff_ref_effort}, bin={agy_bin}{extra_tag})"
+                f"effort={eff_ref_effort}, bin={agy_bin}{extra_tag}; "
+                "requires agy >= 1.6.7 — run 'doctor --ping' to verify version, auth, and live inference)"
             )
         else:
             detail = (
@@ -2142,6 +2143,14 @@ def _ping_failure_fix_hint(
             )
         if kind == "auth" or "not logged in" in low_detail or "api key" in low_detail or "apikey" in low_detail:
             return "run 'codex login' (with a ChatGPT subscription) or 'agent-voice-input auth login'"
+    if provider == "agy":
+        if kind == "upgrade" or "agy >= 1.6.7" in low_detail:
+            return (
+                "upgrade Antigravity CLI to agy >= 1.6.7 "
+                "(isolated per-instance storage requires --gemini-dir/--app-data-dir/--disable-telemetry)"
+            )
+        if kind == "auth" or "agy login" in low_detail:
+            return "run 'agy login' to authenticate Antigravity CLI, or switch [refiner].provider"
     if kind in ("quota", "billing"):
         if provider == "chatgpt":
             return (

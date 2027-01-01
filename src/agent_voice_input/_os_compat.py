@@ -1150,18 +1150,89 @@ def safe_rmtree_nofollow(
     return all_ok
 
 
+def release_and_unlink_file_lock(
+    lock: _zerokit_file_lock.FileLock,
+    *,
+    unlink_lock: bool = True,
+) -> None:
+    """Release ``lock`` and optionally unlink its backing file in platform-safe order.
+
+    POSIX unlinks while holding the lock before closing; Windows releases the
+    file handle before unlinking to avoid sharing violations.
+    """
+    lock_path = lock.path
+    if not unlink_lock:
+        try:
+            lock.release()
+        except OSError:
+            pass
+        return
+    if is_windows():
+        try:
+            lock.release()
+        except OSError:
+            pass
+        try:
+            safe_unlink_nofollow(lock_path)
+        except OSError:
+            pass
+        return
+    try:
+        safe_unlink_nofollow(lock_path)
+    except OSError:
+        pass
+    try:
+        lock.release()
+    except OSError:
+        pass
+
+
+def inheritable_lock_fds(lock: _zerokit_file_lock.FileLock | None) -> tuple[int, ...]:
+    """Return ``(fd,)`` for POSIX ``pass_fds`` inheritance, or ``()`` on Windows / invalid lock."""
+    if is_windows() or lock is None:
+        return ()
+    try:
+        fd = int(lock.fileno())
+    except (AttributeError, ValueError):
+        return ()
+    return (fd,) if fd >= 0 else ()
+
+
+def detach_file_lock_keep_child_flock(lock: _zerokit_file_lock.FileLock) -> None:
+    """Close parent's reference to ``lock`` without calling POSIX ``LOCK_UN`` while a child may hold it.
+
+    On POSIX, ``flock(2)`` locks belong to the open file description: invoking ``LOCK_UN``
+    from the parent drops the lock for any live child that inherited the fd via
+    ``pass_fds``. Closing only the parent fd frees the parent's descriptor while keeping
+    the exclusive lock held until the last child exits. On Windows (where child process
+    trees are governed by Job Objects and lock handles are not inherited), performs a
+    standard ``release()``.
+    """
+    if is_windows():
+        lock.release()
+        return
+    # Deliberate exception: py_zerokit.file_lock.FileLock.release() issues LOCK_UN on the
+    # owner PID, which would release the shared open-file-description flock held by an
+    # inherited child fd. Replacing _unlock_fn with a no-op lets release() clean _HELD_FDS
+    # and close the parent fd without calling LOCK_UN.
+    if hasattr(lock, "_unlock_fn"):
+        lock._unlock_fn = lambda _fd: None  # type: ignore[attr-defined]
+    lock.release()
+
+
 def spawn_process_tree(
     cmd: Sequence[str],
     *,
     popen_fn: Callable[..., subprocess.Popen[Any]] | None = None,
     umask: int | None = None,
+    pass_fds: Collection[int] = (),
     **popen_kwargs: Any,
 ) -> ChildProcessTree:
     """Spawn a subprocess inside an isolated process tree (POSIX session; Windows Job Object).
 
     Forwards ``popen_fn`` so unit tests patching ``subprocess.Popen`` stay compatible.
-    Optional ``umask`` is passed through to ``Popen`` on POSIX only (ignored on Windows,
-    which relies on inherited NTFS DACLs and raises ``ValueError`` if ``umask`` is given).
+    Optional ``umask`` and ``pass_fds`` are passed through to ``Popen`` on POSIX only
+    (ignored on Windows, which relies on inherited NTFS DACLs and Job Objects).
     On Windows, creates a ``KILL_ON_JOB_CLOSE`` Job Object before launch, applies
     ``hidden_subprocess_kwargs()`` (``CREATE_NO_WINDOW``), spawns suspended with
     ``CREATE_SUSPENDED`` when using ``subprocess.Popen``, binds the child to the Job before
@@ -1174,11 +1245,12 @@ def spawn_process_tree(
         kwargs.setdefault("start_new_session", True)
         if umask is not None:
             kwargs["umask"] = int(umask)
+        if pass_fds:
+            kwargs["pass_fds"] = tuple(int(fd) for fd in pass_fds)
         proc = eff_popen(list(cmd), **kwargs)
         return ChildProcessTree(proc, job=None)
 
     kwargs.pop("start_new_session", None)
-    kwargs.pop("umask", None)
     hidden = hidden_subprocess_kwargs()
     if "creationflags" in hidden:
         kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | int(hidden["creationflags"])

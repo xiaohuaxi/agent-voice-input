@@ -53,7 +53,7 @@ def _render_init_config_toml(
         '# effort = ""\n\n'
         "[refiner]\n"
         '# "auto" prefers signed-in ChatGPT OAuth (`agent-voice-input auth login`), then a ChatGPT-signed-in local Codex CLI (`codex-cli`), then configured API keys (openrouter -> deepseek -> dashscope -> gemini -> ...), or falls back to "off"\n'
-        '# To reuse a local Antigravity CLI (`agy`) login instead, set provider = "agy" explicitly (excluded from "auto" because OS-keyring login/billing mode cannot be verified offline)\n'
+        '# To reuse a local Antigravity CLI (`agy >= 1.6.7`) login instead, set provider = "agy" explicitly (excluded from "auto" because OS-keyring login/billing mode cannot be verified offline; verify with `agent-voice-input doctor --ping`)\n'
         f'provider = "{refiner_provider}"\n\n'
         '# Thinking budget: "" (recommended default: "low" for chatgpt, codex-cli, openai, agy, and openrouter; "none" for explicit gpt-6-luna on chatgpt/official openai and other providers) | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
         '# effort = ""\n\n'

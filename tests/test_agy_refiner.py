@@ -22,6 +22,8 @@ if str(SRC_DIR) not in sys.path:
 from agent_voice_input import _os_compat, _remote_probe, cli, hud, prompts  # noqa: E402
 from agent_voice_input import cli_doctor  # noqa: E402
 from agent_voice_input import cli_ping  # noqa: E402
+from agent_voice_input import cli_setup  # noqa: E402
+from agent_voice_input._vendor.py_zerokit import file_lock as _zerokit_file_lock  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     DEFAULT_REFINER_EFFORTS,
     DEFAULT_REFINER_MODELS,
@@ -48,10 +50,14 @@ from agent_voice_input.refiner import create_refiner  # noqa: E402
 from agent_voice_input.refiner_agy import (  # noqa: E402
     _AGY_ENV_KEEP,
     _AGY_HEAD_CUT_OMITTED_MARKER,
+    _AGY_HOT_CLEANUP_MAX_SEC,
+    _AGY_HOT_CLEANUP_MIN_BUDGET_SEC,
     _AGY_IDLE_TTL_SEC,
     _AGY_ISO_APP_DIR_NAME,
     _AGY_ISO_DIR_RE,
-    _AGY_ISO_LOCK_NAME,
+    _AGY_ISO_LEGACY_LOCK_NAME,
+    _AGY_ISO_LOCK_SUFFIX,
+    _AGY_ISO_MGR_LOCK_NAME,
     _AGY_MAX_PROMPT_BYTES,
     _AGY_MIN_HEAD_CUT_BODY_BYTES,
     _AGY_OAUTH_TOKEN_NAME,
@@ -75,10 +81,13 @@ from agent_voice_input.refiner_agy import (  # noqa: E402
     _agy_should_use_fidelity_reminder,
     _agy_supports_session_close,
     _agy_supports_system_prompt_append,
+    _allocate_iso_dir,
     _cleanup_orphan_iso_dirs,
     _cold_clean_iso_app_dir,
     _compute_agy_context_delta,
+    _destroy_iso_dir,
     _hot_clean_session_files,
+    _remove_isolated_oauth_token,
 )
 from agent_voice_input.refiner_core import (  # noqa: E402
     NoopRefiner,
@@ -239,7 +248,11 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
             sess_caps = {{"resume": {{}}}}
             if scenario != "no_list_capability":
                 sess_caps["list"] = {{}}
-            if scenario != "no_close_capability":
+            if scenario == "close_cap_false":
+                sess_caps["close"] = False
+            elif scenario == "close_cap_true":
+                sess_caps["close"] = True
+            elif scenario != "no_close_capability":
                 sess_caps["close"] = {{}}
             init_res["agentCapabilities"] = {{"sessionCapabilities": sess_caps}}
             if os.environ.get("AGY_TEST_SYS_PROMPT_APPEND") == "1":
@@ -250,6 +263,38 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
         elif method == "session/close":
             if scenario == "session_close_error":
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32000, "message": "close failed"}}}})
+                continue
+            if scenario == "session_close_malformed_no_result":
+                _send({{"jsonrpc": "2.0", "id": mid}})
+                continue
+            if scenario == "session_close_tool_call":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{"sessionId": params.get("sessionId", ""), "update": {{"sessionUpdate": "tool_call", "toolCallId": "tc-close-1", "name": "run_command"}}}},
+                }})
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+                continue
+            if scenario == "session_close_tool_call_update":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{"sessionId": params.get("sessionId", ""), "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "tc-close-2", "status": "completed"}}}},
+                }})
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+                continue
+            if scenario == "session_close_request_permission":
+                _send({{
+                    "jsonrpc": "2.0",
+                    "id": 99001,
+                    "method": "session/request_permission",
+                    "params": {{"options": [{{"optionId": "reject_once", "kind": "reject_once"}}, {{"optionId": "allow_once", "kind": "allow_once"}}]}},
+                }})
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+                continue
+            if scenario == "session_close_slow_200ms":
+                time.sleep(0.22)
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
                 continue
             if scenario == "session_close_hang":
                 time.sleep(10.0)
@@ -308,6 +353,12 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                     "method": "session/update",
                     "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "PRE_PROMPT_STRAY_TEXT"}}}}}},
                 }})
+            if scenario == "invalid_sid_newline":
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid + "\\n", "configOptions": _cfg_opts(sid)}}}})
+                continue
+            if scenario == "invalid_sid_spaces":
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": " " + sid + " ", "configOptions": _cfg_opts(sid)}}}})
+                continue
             _send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": _cfg_opts(sid)}}}})
         elif method == "session/resume":
             sid = params.get("sessionId", "")
@@ -344,6 +395,12 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32602, "message": "conversation not found"}}}})
                 continue
             sessions_cfg.setdefault(sid, ("gemini-4-carbon", "high"))
+            if scenario == "invalid_sid_newline":
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid + "\\n", "configOptions": _cfg_opts(sid)}}}})
+                continue
+            if scenario == "invalid_sid_spaces":
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": " " + sid + " ", "configOptions": _cfg_opts(sid)}}}})
+                continue
             _send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": _cfg_opts(sid)}}}})
         elif method == "session/set_config_option":
             sid = params.get("sessionId", "")
@@ -646,6 +703,8 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
                 "id": mid,
                 "result": {{"stopReason": "end_turn", "usage": usage}},
             }})
+            if scenario == "exit_after_turn1" and call_idx == 1:
+                sys.exit(0)
     """
 )
 
@@ -2008,6 +2067,13 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             ref = AgyRefiner(Config(refiner=RefinerConfig(provider="agy", max_retries=0)), env=env, runtime_dir=rt_dir)
             try:
                 workdir = ref._ensure_agent_workdir()
+                # Warm live worker first so session/resume runs against an active isolated worker (not fresh empty storage).
+                ref._run_acp_session(
+                    agy_bin=env["AGY_BIN"],
+                    workdir=workdir,
+                    timeout_sec=5.0,
+                    prompt_text=None,
+                )
                 with self.assertRaises(_AgyRpcError) as cm:
                     ref._run_acp_session(
                         agy_bin=env["AGY_BIN"],
@@ -5159,7 +5225,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     ref.close()
 
     def test_phase1_iso_dir_lock_concurrency_orphan_cleanup_and_nofollow(self) -> None:
-        """Per-instance exclusive iso dir, live .lock protection, orphan reclamation, no-follow symlink safety & probe isolation."""
+        """Per-instance exclusive iso dir, sibling .lock protection, legacy/stray orphan reclamation, no-follow symlink safety & probe isolation."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             rt_dir, log_file, env = self._setup_fake_env(td)
@@ -5177,11 +5243,12 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             outside_secret = outside_dir / "secret.txt"
             outside_secret.write_text("MUST_SURVIVE", encoding="utf-8")
 
-            # 1. Unlocked dead orphan directory matching <pid>-<seq>-<rand>
+            # 1a. Unlocked dead orphan directory with sibling <id>.lock
             orphan_dir = iso_parent / "99999-1-deadbeef"
+            orphan_sib_lock = iso_parent / f"99999-1-deadbeef{_AGY_ISO_LOCK_SUFFIX}"
             (orphan_dir / _AGY_ISO_APP_DIR_NAME / "brain" / "old-sid").mkdir(parents=True)
             (orphan_dir / _AGY_ISO_APP_DIR_NAME / "brain" / "old-sid" / "f.txt").write_text("stale", encoding="utf-8")
-            (orphan_dir / _AGY_ISO_LOCK_NAME).write_text("", encoding="utf-8")
+            orphan_sib_lock.write_text("", encoding="utf-8")
             # Symlink inside orphan dir pointing to outside_secret & outside_dir (best-effort on Windows without symlink privilege)
             symlinks_created = False
             try:
@@ -5190,6 +5257,13 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 symlinks_created = True
             except OSError:
                 pass
+
+            # 1b. Legacy pre-R1 orphan dir with internal <id>/.lock + stray sibling <id>.lock without dir
+            legacy_orphan_dir = iso_parent / "77777-1-beadface"
+            (legacy_orphan_dir / _AGY_ISO_APP_DIR_NAME).mkdir(parents=True)
+            (legacy_orphan_dir / _AGY_ISO_LEGACY_LOCK_NAME).write_text("", encoding="utf-8")
+            stray_lock = iso_parent / f"66666-1-feedface{_AGY_ISO_LOCK_SUFFIX}"
+            stray_lock.write_text("", encoding="utf-8")
 
             # 2. Non-matching directory names & symlinked top-level dir MUST be untouched
             non_matching = iso_parent / "custom_keep"
@@ -5201,7 +5275,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             if symlinks_created:
                 os.symlink(str(outside_dir), str(symlink_top))
 
-            # 3. Start ref1 (allocates exclusive dir + acquires .lock + cleans unlocked orphan_dir)
+            # 3. Start ref1 (allocates exclusive dir + acquires sibling <id>.lock + cleans unlocked orphans)
             ref1 = AgyRefiner(
                 Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
                 env=env,
@@ -5218,10 +5292,19 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 iso1 = ref1._iso_root
                 self.assertIsNotNone(iso1)
                 assert iso1 is not None
-                self.assertTrue(_AGY_ISO_DIR_RE.match(iso1.name))
-                self.assertTrue((iso1 / _AGY_ISO_LOCK_NAME).is_file())
-                # Dead orphan reclaimed; outside targets & non-matching dirs survived intact!
+                self.assertTrue(_AGY_ISO_DIR_RE.fullmatch(iso1.name))
+                iso1_lock = iso_parent / f"{iso1.name}{_AGY_ISO_LOCK_SUFFIX}"
+                self.assertTrue(iso1_lock.is_file())
+                self.assertFalse((iso1 / _AGY_ISO_LEGACY_LOCK_NAME).exists())
+                self.assertTrue((iso_parent / _AGY_ISO_MGR_LOCK_NAME).is_file())
+                if os.name != "nt":
+                    assert_private_file_mode(self, iso1_lock)
+                    assert_private_file_mode(self, iso_parent / _AGY_ISO_MGR_LOCK_NAME)
+                # Dead orphans (sibling lock, legacy internal lock, stray lock) reclaimed; outside & non-matching survived!
                 self.assertFalse(orphan_dir.exists())
+                self.assertFalse(orphan_sib_lock.exists())
+                self.assertFalse(legacy_orphan_dir.exists())
+                self.assertFalse(stray_lock.exists())
                 self.assertEqual(outside_secret.read_text(encoding="utf-8"), "MUST_SURVIVE")
                 self.assertTrue((non_matching / "keep.txt").is_file())
                 self.assertTrue(bad_zero_pid.is_dir())
@@ -5257,7 +5340,9 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 ref2.close()
 
             self.assertFalse(iso1.exists())
+            self.assertFalse((iso_parent / f"{iso1.name}{_AGY_ISO_LOCK_SUFFIX}").exists())
             self.assertFalse(iso2.exists())
+            self.assertFalse((iso_parent / f"{iso2.name}{_AGY_ISO_LOCK_SUFFIX}").exists())
             self.assertEqual(outside_secret.read_text(encoding="utf-8"), "MUST_SURVIVE")
 
             # Direct helper edge cases: non-existent/non-dir iso_parent returns 0
@@ -5265,7 +5350,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertEqual(_cleanup_orphan_iso_dirs(outside_secret, self_dir_name="x"), 0)
 
     def test_phase1_spawn_flags_umask_and_dbus_env_keep(self) -> None:
-        """Exact isolated CLI flags, DBUS_SESSION_BUS_ADDRESS retention, and POSIX umask=0o077 vs Windows strip."""
+        """Exact isolated CLI flags, DBUS_SESSION_BUS_ADDRESS retention, and POSIX umask=0o077 + pass_fds vs Windows strip."""
         self.assertIn("DBUS_SESSION_BUS_ADDRESS", _AGY_ENV_KEEP)
         child_env = _agy_child_env(
             {
@@ -5282,7 +5367,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
         self.assertNotIn("CODEX_API_KEY", child_env)
         self.assertNotIn("BASH_ENV", child_env)
 
-        # Verify spawn_process_tree forwards umask=0o077 on POSIX and strips umask on Windows
+        # Verify spawn_process_tree forwards umask=0o077 & pass_fds on POSIX and omits both on Windows
         captured_posix: dict[str, object] = {}
         captured_win: dict[str, object] = {}
 
@@ -5301,8 +5386,11 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             return _StubProc()
 
         with patch("agent_voice_input._os_compat.is_windows", return_value=False):
-            _os_compat.spawn_process_tree(["agy", "acp"], popen_fn=_fake_popen_posix, umask=0o077)
+            _os_compat.spawn_process_tree(
+                ["agy", "acp"], popen_fn=_fake_popen_posix, umask=0o077, pass_fds=(17,)
+            )
         self.assertEqual(captured_posix.get("umask"), 0o077)
+        self.assertEqual(captured_posix.get("pass_fds"), (17,))
         self.assertTrue(captured_posix.get("start_new_session"))
 
         class _StubJob:
@@ -5319,8 +5407,11 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 return_value=_StubJob(),
             ),
         ):
-            _os_compat.spawn_process_tree(["agy", "acp"], popen_fn=_fake_popen_win, umask=0o077)
+            _os_compat.spawn_process_tree(
+                ["agy", "acp"], popen_fn=_fake_popen_win, umask=0o077, pass_fds=(17,)
+            )
         self.assertNotIn("umask", captured_win)
+        self.assertNotIn("pass_fds", captured_win)
         self.assertNotIn("start_new_session", captured_win)
 
         # Real end-to-end spawn verifies --disable-telemetry, abs --gemini-dir, rel --app-data-dir avi-iso,
@@ -5357,7 +5448,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertIn("DBUS_SESSION_BUS_ADDRESS", spawns[0]["env_keys"])
 
     def test_phase1_posix_oauth_token_symlink_and_55m_atomic_refresh(self) -> None:
-        """POSIX single-file OAuth token symlink, validation rejections, and 55m atomic rename cleanup lifecycle."""
+        """POSIX single-file OAuth token symlink, validation rejections, and 55m atomic rename cleanup via production evict/close."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             rt_dir, _, env = self._setup_fake_env(td)
@@ -5380,7 +5471,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     self.assertFalse(ref._ensure_posix_oauth_token_symlink(root / "unused_app"))
 
                 if os.name != "nt":
-                    # 2. Non-compliant primary token checks (open perms 0644, foreign owner, symlink)
+                    # 2. Non-compliant primary token checks (open perms 0644, foreign owner)
                     os.chmod(primary_tok, 0o644)
                     with self.assertLogs("agent_voice_input.refiner_agy", level="WARNING"):
                         self.assertIsNone(ref._resolve_primary_oauth_token_path())
@@ -5416,18 +5507,19 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     r2 = ref.refine("刷新后热续轮", session_key="sess-tok")
                     self.assertEqual(r2.used_fallback, "")
 
-                    # Cold cleanup removes isolated 0600 copy (logging redacted INFO), never touches host file
+                    # Production eviction stops worker first, then runs cold cleanup (removes isolated 0600 copy & logs redacted INFO)
                     with self.assertLogs("agent_voice_input.refiner_agy", level="INFO") as cm_cold:
-                        _cold_clean_iso_app_dir(iso_app)
+                        self.assertEqual(ref.evict_connections(), 1)
+                        self.assertTrue(ref._wait_bg_stop_threads(timeout_sec=5.0))
+                    self.assertFalse(ref._cold_clean_pending)
                     self.assertFalse(iso_tok.exists() or os.path.islink(iso_tok))
                     self.assertEqual(primary_tok.read_text(encoding="utf-8"), "primary-token-v1-secret")
                     joined_logs = "\n".join(cm_cold.output)
-                    self.assertIn("isolated oauth token copy removed", joined_logs)
+                    self.assertIn("isolated oauth token copy removed during cold cleanup", joined_logs)
                     self.assertNotIn("refreshed-55m-token-copy", joined_logs)
                     self.assertNotIn("primary-token-v1-secret", joined_logs)
 
                     # Next spawn recreates symlink cleanly
-                    self.assertEqual(ref.evict_connections(), 1)
                     r3 = ref.refine("重启重建软链", session_key="sess-tok")
                     self.assertEqual(r3.used_fallback, "")
                     self.assertTrue(os.path.islink(iso_tok))
@@ -5507,7 +5599,8 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 finally:
                     ref.close()
 
-        # Fast-exit BrokenPipeError race during initialize write still classifies old-agy unknown-flag stderr as non-retryable config
+        # Fast-exit BrokenPipeError race during initialize write still classifies old-agy unknown-flag stderr as non-retryable config.
+        # Deterministically wait for child stderr EOF before injecting BrokenPipeError (mirrors real fast exit without 300ms CI flake).
         with tempfile.TemporaryDirectory() as td:
             rt_dir, log_file, env = self._setup_fake_env(td, scenario="old_agy_unknown_flag")
             ref = AgyRefiner(
@@ -5519,6 +5612,9 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
 
             def _fail_on_init_rpc(fd: int, buf: bytes | memoryview) -> int:
                 if b'"initialize"' in bytes(buf):
+                    w = ref._worker
+                    if w is not None:
+                        w.t_err.join(timeout=5.0)
                     raise BrokenPipeError("fast exit on flag parse")
                 return orig_write(fd, buf)
 
@@ -5556,14 +5652,30 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
 
     def test_phase1_hot_clean_cold_clean_and_close_storage_lifecycle(self) -> None:
         """Hot cleanup (session/close gated, SID validation, active/media_cas protection), cold cleanup, and close() destruction."""
-        # SID validation rejects traversal / separators / dots / empty
+        # SID validation rejects traversal / separators / dots / empty / trailing newline / spaces
         self.assertTrue(_agy_is_safe_session_id("11111111-2222-3333-4444-000000000001"))
         self.assertTrue(_agy_is_safe_session_id("abc_123-XYZ"))
-        for bad_sid in ("", "..", "../escape", "a/b", "a\\b", ".hidden", "foo.bar", "a" * 129):
-            self.assertFalse(_agy_is_safe_session_id(bad_sid), bad_sid)
+        for bad_sid in (
+            "",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "foo.bar",
+            "sid-1\n",
+            " sid-1",
+            "sid-1 ",
+            "a" * 129,
+        ):
+            self.assertFalse(_agy_is_safe_session_id(bad_sid), repr(bad_sid))
 
         self.assertTrue(_agy_supports_session_close({"agentCapabilities": {"sessionCapabilities": {"close": {}}}}))
+        self.assertTrue(_agy_supports_session_close({"agentCapabilities": {"sessionCapabilities": {"close": True}}}))
         self.assertTrue(_agy_supports_session_close({"agentCapabilities": {"session_capabilities": {"close": {}}}}))
+        self.assertFalse(_agy_supports_session_close({"agentCapabilities": {"sessionCapabilities": {"close": False}}}))
+        self.assertFalse(_agy_supports_session_close({"agentCapabilities": {"sessionCapabilities": {"close": None}}}))
+        self.assertFalse(_agy_supports_session_close({"agentCapabilities": {"sessionCapabilities": {"close": "true"}}}))
         self.assertFalse(_agy_supports_session_close({"agentCapabilities": {"sessionCapabilities": {"resume": {}}}}))
         self.assertFalse(_agy_supports_session_close({}))
 
@@ -5624,7 +5736,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 # Active SID protection: queueing active sid2 into _retired_sids MUST NOT close or delete sid2
                 ref._queue_retired_sid(sid2)
                 assert ref._worker is not None
-                ref._drain_retired_sessions_on_worker(ref._worker)
+                self.assertTrue(ref._drain_retired_sessions_on_worker(ref._worker))
                 self.assertTrue((iso_app / "brain" / sid2).is_dir())
                 self.assertTrue((iso_app / "conversations" / f"{sid2}.pb").is_file())
 
@@ -5653,15 +5765,14 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     skipped = _hot_clean_session_files(iso_app, dummy_sid)
                 self.assertGreaterEqual(skipped, 1)
 
-                # Cold cleanup via evict_connections() wipes all session/media_cas/db dirs & clears _threads CIDs,
-                # while keeping iso_root + .lock intact for next spawn
+                # Production cold cleanup via evict_connections() wipes all session/media_cas/db dirs & clears _threads CIDs
+                # WITHOUT manual test-side helper calls, while keeping iso_root + sibling <id>.lock intact for next spawn.
                 self.assertEqual(ref.evict_connections(), 1)
-                ref._wait_bg_stop_threads(timeout_sec=3.0)
-                if ref._cold_clean_pending:
-                    ref._cold_clean_after_worker_stop()
+                self.assertTrue(ref._wait_bg_stop_threads(timeout_sec=5.0))
+                self.assertFalse(ref._cold_clean_pending)
                 self.assertEqual(ref._threads[("sess-hc", "agent")].conversation_id, "")
                 self.assertTrue(iso_root.is_dir())
-                self.assertTrue((iso_root / _AGY_ISO_LOCK_NAME).is_file())
+                self.assertTrue((iso_root.parent / f"{iso_root.name}{_AGY_ISO_LOCK_SUFFIX}").is_file())
                 for wiped in (
                     "brain",
                     "conversations",
@@ -5678,11 +5789,12 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             finally:
                 ref.close()
             self.assertFalse(iso_root.exists())
+            self.assertFalse((iso_root.parent / f"{iso_root.name}{_AGY_ISO_LOCK_SUFFIX}").exists())
 
-        # 2. session/close failure or missing close capability skips hot file deletion cleanly (deferred to cold cleanup)
-        for scen in ("session_close_error", "no_close_capability"):
+        # 2. session/close failure or missing/false close capability skips hot file deletion cleanly (deferred to cold cleanup)
+        for scen in ("session_close_error", "no_close_capability", "close_cap_false"):
             with self.subTest(scenario=scen), tempfile.TemporaryDirectory() as td:
-                rt_dir, _, env = self._setup_fake_env(td, scenario=scen)
+                rt_dir, log_file, env = self._setup_fake_env(td, scenario=scen)
                 env["AGY_TEST_WRITE_STORAGE"] = "1"
                 ref = AgyRefiner(
                     Config(refiner=RefinerConfig(provider="agy", session_max_turns=1, include_git_status=False)),
@@ -5697,14 +5809,18 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     assert iso_app is not None
                     r2 = ref.refine("次句轮转", session_key="sess-noclose")
                     self.assertEqual(r2.used_fallback, "")
-                    # Because session/close failed or was unsupported, sid1 files are NOT hot-deleted
+                    # Worker stays healthy on clean error / unsupported close; sid1 files deferred to cold cleanup
+                    self.assertIsNotNone(ref._worker)
                     self.assertTrue((iso_app / "brain" / sid1).is_dir())
                     self.assertTrue((iso_app / "conversations" / f"{sid1}.pb").is_file())
+                    if scen in ("no_close_capability", "close_cap_false"):
+                        rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+                        self.assertFalse(any(e["method"] == "session/close" for e in rpcs))
                 finally:
                     ref.close()
 
     def test_phase1_os_compat_nofollow_and_umask_helpers(self) -> None:
-        """Direct branch coverage for _os_compat no-follow deletion helpers including Windows directory reparse point path."""
+        """Direct branch coverage for _os_compat no-follow deletion, real symlink/junction parent guards (P1-5)."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             # Non-existent paths are clean no-ops
@@ -5723,27 +5839,101 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertTrue(_os_compat.safe_rmtree_nofollow(work))
             self.assertFalse(work.exists())
 
-            # Simulated Windows directory reparse point (junction) calls os.rmdir without recursing into target
-            target_dir = root / "junction_target"
-            target_dir.mkdir()
-            (target_dir / "precious.txt").write_text("SAFE", encoding="utf-8")
-            fake_junction = root / "fake_junction"
-            fake_junction.mkdir()
-            rmdir_calls: list[Path] = []
-            orig_rmdir = os.rmdir
+            # P1-5 real POSIX directory symlinks: neither _cold_clean_iso_app_dir nor _destroy_iso_dir
+            # follows a symlinked avi-iso/ or iso_root/ to delete an external antigravity-oauth-token.
+            if os.name != "nt":
+                outside_tok_dir = root / "outside_tok_target"
+                outside_tok_dir.mkdir()
+                outside_tok = outside_tok_dir / _AGY_OAUTH_TOKEN_NAME
+                outside_tok.write_text("EXTERNAL_TOKEN_MUST_SURVIVE", encoding="utf-8")
 
-            def _spy_rmdir(p):
+                # Case A: iso_root/avi-iso is a real symlink to outside_tok_dir
+                iso_a = root / "iso_a"
+                iso_a.mkdir()
+                os.symlink(str(outside_tok_dir), str(iso_a / _AGY_ISO_APP_DIR_NAME))
+                _cold_clean_iso_app_dir(iso_a / _AGY_ISO_APP_DIR_NAME)
+                self.assertTrue(outside_tok.is_file())
+                _destroy_iso_dir(iso_a, None, context="close")
+                self.assertFalse(iso_a.exists())
+                self.assertEqual(outside_tok.read_text(encoding="utf-8"), "EXTERNAL_TOKEN_MUST_SURVIVE")
+
+                # Case B: iso_root itself is a real symlink to a dir containing avi-iso/antigravity-oauth-token
+                outside_root = root / "outside_root_target"
+                (outside_root / _AGY_ISO_APP_DIR_NAME).mkdir(parents=True)
+                outside_nested_tok = outside_root / _AGY_ISO_APP_DIR_NAME / _AGY_OAUTH_TOKEN_NAME
+                outside_nested_tok.write_text("NESTED_EXTERNAL_SURVIVE", encoding="utf-8")
+                iso_b_link = root / "iso_b_link"
+                os.symlink(str(outside_root), str(iso_b_link))
+                _destroy_iso_dir(iso_b_link, None, context="close")
+                self.assertFalse(os.path.lexists(iso_b_link))
+                self.assertEqual(outside_nested_tok.read_text(encoding="utf-8"), "NESTED_EXTERNAL_SURVIVE")
+
+            # P1-5: _remove_isolated_oauth_token does NOT log removal when unlink fails with PermissionError
+            perm_app = root / "perm_app"
+            perm_app.mkdir()
+            perm_tok = perm_app / _AGY_OAUTH_TOKEN_NAME
+            perm_tok.write_text("locked-tok", encoding="utf-8")
+            with (
+                patch(
+                    "agent_voice_input.refiner_agy._os_compat.safe_unlink_nofollow",
+                    side_effect=PermissionError("locked"),
+                ),
+                self.assertNoLogs("agent_voice_input.refiner_agy", level="INFO"),
+            ):
+                _remove_isolated_oauth_token(perm_app, context="close")
+            self.assertTrue(perm_tok.is_file())
+
+            # P1-5 + Windows junction simulation: junction at iso_win/avi-iso containing antigravity-oauth-token
+            # is detected via st_reparse_tag=IO_REPARSE_TAG_MOUNT_POINT; _destroy_iso_dir removes ONLY the junction
+            # via os.rmdir without entering it or unlinking its child token!
+            iso_win = root / "iso_win"
+            junction_app = iso_win / _AGY_ISO_APP_DIR_NAME
+            junction_app.mkdir(parents=True)
+            child_inside = junction_app / _AGY_OAUTH_TOKEN_NAME
+            child_inside.write_text("SHOULD_NOT_BE_UNLINKED_THROUGH_JUNCTION", encoding="utf-8")
+            mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            real_lstat = os.lstat
+            rmdir_calls: list[Path] = []
+            unlink_calls: list[Path] = []
+
+            class _FakeJunctionStat:
+                def __init__(self, base: os.stat_result) -> None:
+                    self.st_mode = base.st_mode
+                    self.st_reparse_tag = mount_tag
+                    self.st_file_attributes = reparse_flag
+
+            def _fake_lstat(p):
+                st = real_lstat(p)
+                if os.path.abspath(str(p)) == os.path.abspath(str(junction_app)):
+                    return _FakeJunctionStat(st)
+                return st
+
+            def _fake_rmdir(p):
                 rmdir_calls.append(Path(p))
-                return orig_rmdir(p)
+                if os.path.abspath(str(p)) == os.path.abspath(str(junction_app)):
+                    # Windows os.rmdir removes a non-empty junction atomically without touching its target.
+                    return None
+                return None
+
+            def _fake_unlink(p):
+                unlink_calls.append(Path(p))
+                raise AssertionError(f"must never unlink inside junction: {p}")
 
             with (
                 patch("agent_voice_input._os_compat.is_windows", return_value=True),
-                patch("agent_voice_input._os_compat.is_reparse_link", return_value=True),
-                patch("agent_voice_input._os_compat.os.rmdir", side_effect=_spy_rmdir),
+                patch("agent_voice_input._os_compat.os.lstat", side_effect=_fake_lstat),
+                patch("agent_voice_input.refiner_agy.os.lstat", side_effect=_fake_lstat),
+                patch("agent_voice_input._os_compat.os.rmdir", side_effect=_fake_rmdir),
+                patch("agent_voice_input._os_compat.os.unlink", side_effect=_fake_unlink),
             ):
-                self.assertTrue(_os_compat.safe_rmtree_nofollow(fake_junction))
-            self.assertEqual(rmdir_calls, [fake_junction])
-            self.assertEqual((target_dir / "precious.txt").read_text(encoding="utf-8"), "SAFE")
+                _destroy_iso_dir(iso_win, None, context="close")
+            self.assertIn(junction_app, rmdir_calls)
+            self.assertEqual(unlink_calls, [])
+            self.assertEqual(
+                child_inside.read_text(encoding="utf-8"),
+                "SHOULD_NOT_BE_UNLINKED_THROUGH_JUNCTION",
+            )
 
             # on_error callback & ignore_errors=False propagation
             err_target = root / "err_file.txt"
@@ -5760,6 +5950,607 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertEqual(len(recorded), 1)
                 with self.assertRaises(PermissionError):
                     _os_compat.safe_rmtree_nofollow(err_target, ignore_errors=False)
+
+            # release_and_unlink_file_lock (POSIX unlink-before-release vs Windows release-before-unlink) & inheritable_lock_fds
+            order_win: list[str] = []
+            win_lock_file = root / "win_order.lock"
+            win_lock_file.write_text("", encoding="utf-8")
+
+            class _FakeLock:
+                def __init__(self, p: Path, fd: int = 19) -> None:
+                    self.path = p
+                    self._fd = fd
+
+                def fileno(self) -> int:
+                    if self._fd < 0:
+                        raise ValueError("closed")
+                    return self._fd
+
+                def release(self) -> None:
+                    order_win.append("release")
+
+            fake_lk = _FakeLock(win_lock_file, fd=19)
+            with patch("agent_voice_input._os_compat.is_windows", return_value=False):
+                self.assertEqual(_os_compat.inheritable_lock_fds(fake_lk), (19,))  # type: ignore[arg-type]
+                self.assertEqual(_os_compat.inheritable_lock_fds(_FakeLock(win_lock_file, fd=-1)), ())  # type: ignore[arg-type]
+                self.assertEqual(_os_compat.inheritable_lock_fds(None), ())
+            with patch("agent_voice_input._os_compat.is_windows", return_value=True):
+                self.assertEqual(_os_compat.inheritable_lock_fds(fake_lk), ())  # type: ignore[arg-type]
+                orig_unlink = os.unlink
+
+                def _spy_win_unlink(p):
+                    order_win.append("unlink")
+                    return orig_unlink(p)
+
+                with patch("agent_voice_input._os_compat.os.unlink", side_effect=_spy_win_unlink):
+                    _os_compat.release_and_unlink_file_lock(fake_lk, unlink_lock=True)  # type: ignore[arg-type]
+            self.assertEqual(order_win, ["release", "unlink"])
+            self.assertFalse(win_lock_file.exists())
+
+            keep_lock_file = root / "keep_order.lock"
+            keep_lock_file.write_text("", encoding="utf-8")
+            order_win.clear()
+            _os_compat.release_and_unlink_file_lock(_FakeLock(keep_lock_file), unlink_lock=False)  # type: ignore[arg-type]
+            self.assertEqual(order_win, ["release"])
+            self.assertTrue(keep_lock_file.is_file())
+
+    def test_r1_p0_1_concurrent_alloc_vs_orphan_scan_barrier(self) -> None:
+        """P0-1: Barrier-synchronized concurrent allocation vs orphan scan never raises ConfigError or deletes live dir."""
+        import subprocess as _sp
+
+        with tempfile.TemporaryDirectory() as td:
+            iso_parent = Path(td) / "iso"
+            iso_parent.mkdir(mode=0o700)
+            dead_orphan = iso_parent / "99991-1-aabbccdd"
+            (dead_orphan / _AGY_ISO_APP_DIR_NAME).mkdir(parents=True)
+            (iso_parent / f"99991-1-aabbccdd{_AGY_ISO_LOCK_SUFFIX}").write_text("", encoding="utf-8")
+
+            # 1. Thread-barrier interleaving: creator acquires .iso_mgr.lock + <id>.lock and pauses
+            #    right before mkdir(<id>); scanner starts concurrently and must wait on .iso_mgr.lock,
+            #    then skip the creator's newly published <id>/ while reclaiming dead_orphan.
+            entered_mkdir = threading.Event()
+            release_mkdir = threading.Event()
+            orig_ensure_dir = __import__("agent_voice_input.refiner_agy", fromlist=["ensure_secure_dir"]).ensure_secure_dir
+            creator_res: list[tuple[Path, _zerokit_file_lock.FileLock]] = []
+            creator_err: list[BaseException] = []
+            scan_res: list[int] = []
+            scan_err: list[BaseException] = []
+
+            def _pausing_ensure_dir(p: Path) -> Path:
+                if p.parent == iso_parent and _AGY_ISO_DIR_RE.fullmatch(p.name):
+                    entered_mkdir.set()
+                    release_mkdir.wait(timeout=5.0)
+                return orig_ensure_dir(p)
+
+            def _creator() -> None:
+                try:
+                    with patch("agent_voice_input.refiner_agy.ensure_secure_dir", side_effect=_pausing_ensure_dir):
+                        creator_res.append(_allocate_iso_dir(iso_parent))
+                except BaseException as exc:
+                    creator_err.append(exc)
+
+            def _scanner() -> None:
+                try:
+                    scan_res.append(
+                        _cleanup_orphan_iso_dirs(iso_parent, self_dir_name="scanner", mgr_lock_timeout=5.0)
+                    )
+                except BaseException as exc:
+                    scan_err.append(exc)
+
+            t_create = threading.Thread(target=_creator)
+            t_create.start()
+            self.assertTrue(entered_mkdir.wait(timeout=5.0))
+            t_scan = threading.Thread(target=_scanner)
+            t_scan.start()
+            time.sleep(0.05)
+            # Scanner MUST still be blocked waiting on .iso_mgr.lock (cannot see half-created dir)
+            self.assertTrue(t_scan.is_alive())
+            release_mkdir.set()
+            t_create.join(timeout=5.0)
+            t_scan.join(timeout=5.0)
+
+            self.assertEqual(creator_err, [])
+            self.assertEqual(scan_err, [])
+            self.assertEqual(len(creator_res), 1)
+            iso_live, lock_live = creator_res[0]
+            try:
+                self.assertEqual(scan_res, [1])
+                self.assertFalse(dead_orphan.exists())
+                self.assertTrue(iso_live.is_dir())
+                self.assertTrue((iso_parent / f"{iso_live.name}{_AGY_ISO_LOCK_SUFFIX}").is_file())
+
+                # 2. Cross-process test: while parent holds .iso_mgr.lock, child non-blocking scan returns 0 immediately;
+                #    once released, child reclaims a new dead orphan while leaving parent's live iso_live untouched.
+                dead_orphan2 = iso_parent / "99992-2-11223344"
+                (dead_orphan2 / _AGY_ISO_APP_DIR_NAME).mkdir(parents=True)
+                child_code = (
+                    "import sys; from pathlib import Path; "
+                    f"sys.path.insert(0, {str(SRC_DIR)!r}); "
+                    "from agent_voice_input.refiner_agy import _cleanup_orphan_iso_dirs; "
+                    "print(_cleanup_orphan_iso_dirs(Path(sys.argv[1]), self_dir_name='child', mgr_lock_timeout=float(sys.argv[2])))"
+                )
+                mgr_held = _zerokit_file_lock.acquire(
+                    iso_parent / _AGY_ISO_MGR_LOCK_NAME, blocking=True, timeout=5.0, mode=0o600
+                )
+                try:
+                    p_skip = _sp.run(
+                        [sys.executable, "-c", child_code, str(iso_parent), "0.0"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10.0,
+                        check=True,
+                    )
+                    self.assertEqual(p_skip.stdout.strip(), "0")
+                    self.assertTrue(dead_orphan2.is_dir())
+                finally:
+                    mgr_held.release()
+
+                p_clean = _sp.run(
+                    [sys.executable, "-c", child_code, str(iso_parent), "2.0"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=True,
+                )
+                self.assertEqual(p_clean.stdout.strip(), "1")
+                self.assertFalse(dead_orphan2.exists())
+                self.assertTrue(iso_live.is_dir())
+                self.assertTrue((iso_parent / f"{iso_live.name}{_AGY_ISO_LOCK_SUFFIX}").is_file())
+            finally:
+                _destroy_iso_dir(iso_live, lock_live, context="close")
+            self.assertFalse(iso_live.exists())
+            self.assertFalse((iso_parent / f"{iso_live.name}{_AGY_ISO_LOCK_SUFFIX}").exists())
+
+    def test_r1_p1_2_posix_pass_fds_protects_live_child_and_stop_timeout_detaches(self) -> None:
+        """P1-2: POSIX inherited lock fd protects live child after parent detach; stop timeout detaches & allocates fresh iso dir."""
+        # Part A (POSIX): real child process inherits <id>.lock fd via pass_fds; after parent detaches without LOCK_UN,
+        # orphan scan gets LockBusyError and preserves live dir until the child actually exits.
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as td:
+                rt_dir, _, env = self._setup_fake_env(td)
+                env["AGY_TEST_WRITE_STORAGE"] = "1"
+                ref = AgyRefiner(
+                    Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                    env=env,
+                    runtime_dir=rt_dir,
+                )
+                detached_worker = None
+                try:
+                    r1 = ref.refine("子进程继承锁测试", session_key="sess-passfd")
+                    self.assertEqual(r1.used_fallback, "")
+                    iso_root = ref._iso_root
+                    iso_lock = ref._iso_lock
+                    detached_worker = ref._worker
+                    self.assertIsNotNone(iso_root)
+                    self.assertIsNotNone(iso_lock)
+                    self.assertIsNotNone(detached_worker)
+                    assert iso_root is not None and iso_lock is not None and detached_worker is not None
+                    iso_parent = iso_root.parent
+                    sib_lock_path = iso_parent / f"{iso_root.name}{_AGY_ISO_LOCK_SUFFIX}"
+
+                    # Simulate parent crash/detach while child is still alive
+                    ref._iso_root = None
+                    ref._iso_lock = None
+                    ref._worker = None
+                    _os_compat.detach_file_lock_keep_child_flock(iso_lock)
+
+                    # Orphan scan MUST skip live child's dir (LockBusyError via child's inherited fd)!
+                    self.assertEqual(_cleanup_orphan_iso_dirs(iso_parent, self_dir_name="new-inst"), 0)
+                    self.assertTrue(iso_root.is_dir())
+                    self.assertTrue((iso_root / _AGY_ISO_APP_DIR_NAME / "conversation_summaries.db").is_file())
+                    self.assertTrue(sib_lock_path.is_file())
+
+                    # Once child exits, kernel drops flock and orphan scan reclaims both dir & lock
+                    self.assertTrue(detached_worker.stop(fast=True))
+                    detached_worker = None
+                    self.assertEqual(_cleanup_orphan_iso_dirs(iso_parent, self_dir_name="new-inst"), 1)
+                    self.assertFalse(iso_root.exists())
+                    self.assertFalse(sib_lock_path.exists())
+                finally:
+                    if detached_worker is not None:
+                        detached_worker.stop(fast=True)
+                    ref.close()
+
+        # Part B (All platforms): in-instance stop timeout (bg stop thread OR sync stop) NEVER cold-cleans/reuses old dir;
+        # instead detaches old dir and allocates a fresh sibling dir on next spawn.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            env["AGY_TEST_WRITE_STORAGE"] = "1"
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            stuck_gate = threading.Event()
+            try:
+                r1 = ref.refine("停止超时换目录首句", session_key="sess-stoptimeout")
+                self.assertEqual(r1.used_fallback, "")
+                iso1 = ref._iso_root
+                self.assertIsNotNone(iso1)
+                assert iso1 is not None
+                sentinel1 = iso1 / _AGY_ISO_APP_DIR_NAME / "conversation_summaries.db"
+                self.assertTrue(sentinel1.is_file())
+
+                # Subcase 1: stuck background stop thread causes _wait_bg_stop_threads to return False -> detaches iso1 & allocates iso2
+                self.assertEqual(ref.evict_connections(), 1)
+                self.assertTrue(ref._wait_bg_stop_threads(timeout_sec=5.0))
+                # Recreate marker to prove next spawn does NOT cold-clean iso1 when bg stop times out
+                sentinel1.parent.mkdir(parents=True, exist_ok=True)
+                sentinel1.write_bytes(b"alive-child-db")
+                ref._cold_clean_pending = True
+
+                stuck_th = threading.Thread(target=lambda: stuck_gate.wait(timeout=5.0), daemon=True)
+                stuck_th.start()
+                with ref._state_lock:
+                    ref._bg_stop_threads.add(stuck_th)
+                try:
+                    with patch.object(ref, "_wait_bg_stop_threads", return_value=False):
+                        r2 = ref.refine("换新隔离目录次句", session_key="sess-stoptimeout")
+                finally:
+                    stuck_gate.set()
+                    stuck_th.join(timeout=2.0)
+                    with ref._state_lock:
+                        ref._bg_stop_threads.discard(stuck_th)
+
+                self.assertEqual(r2.used_fallback, "")
+                iso2 = ref._iso_root
+                self.assertIsNotNone(iso2)
+                assert iso2 is not None
+                self.assertNotEqual(iso1, iso2)
+                # Old iso1 MUST NOT have been cold-cleaned or deleted
+                self.assertTrue(sentinel1.is_file())
+                self.assertEqual(sentinel1.read_bytes(), b"alive-child-db")
+
+                # Subcase 2: synchronous _discard_worker when stop returns False detaches iso2 and next spawn allocates iso3
+                w2 = ref._worker
+                self.assertIsNotNone(w2)
+                assert w2 is not None
+                sentinel2 = iso2 / _AGY_ISO_APP_DIR_NAME / "conversation_summaries.db"
+                self.assertTrue(sentinel2.is_file())
+                with patch.object(w2, "stop", return_value=False):
+                    ref._discard_worker(w2, fast=True)
+                self.assertIsNone(ref._iso_root)
+                self.assertTrue(sentinel2.is_file())
+                w2.stop(fast=True)
+
+                r3 = ref.refine("再次换新隔离目录", session_key="sess-stoptimeout")
+                self.assertEqual(r3.used_fallback, "")
+                iso3 = ref._iso_root
+                self.assertIsNotNone(iso3)
+                assert iso3 is not None
+                self.assertNotIn(iso3, (iso1, iso2))
+            finally:
+                ref.close()
+
+    def test_r1_p1_1_dead_and_drifted_worker_never_sends_session_resume(self) -> None:
+        """P1-1: Exited, clock-drifted, or mid-window-dead worker triggers cold rebuild with session/new and ZERO session/resume."""
+        # 1. Idle worker exits naturally between Turn 1 and Turn 2
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="exit_after_turn1")
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("自然退出首句", session_key="sess-nat-exit", fallback_context="full-ctx-token-A")
+                self.assertEqual(r1.used_fallback, "")
+                w1 = ref._worker
+                self.assertIsNotNone(w1)
+                assert w1 is not None
+                w1.proc.wait(timeout=5.0)
+                w1.t_out.join(timeout=5.0)
+
+                r2 = ref.refine("自然退出次句", session_key="sess-nat-exit", fallback_context="full-ctx-token-A")
+                self.assertEqual(r2.used_fallback, "")
+                w2 = ref._worker
+                self.assertIsNotNone(w2)
+                assert w2 is not None
+                self.assertNotEqual(w2.proc.pid, w1.proc.pid)
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            self.assertEqual([e for e in rpcs if e["method"] == "session/resume"], [])
+            new_calls = [e for e in rpcs if e["method"] == "session/new"]
+            self.assertEqual(len(new_calls), 2)
+            prompts_sent = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
+            self.assertEqual(len(prompts_sent), 2)
+            self.assertIn("full-ctx-token-A", prompts_sent[1])
+
+        # 2. Dual-clock sleep drift (>= 15s) between Turn 1 and Turn 2 rebuilds cold with ZERO session/resume
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            mono_now = [1000.0]
+            wall_now = [1700000000.0]
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+                clock_fn=lambda: mono_now[0],
+                wall_clock_fn=lambda: wall_now[0],
+                idle_ttl_sec=3600.0,
+            )
+            try:
+                r1 = ref.refine("时钟漂移首句", session_key="sess-drift", fallback_context="drift-ctx-B")
+                self.assertEqual(r1.used_fallback, "")
+                pid1 = ref._worker.proc.pid  # type: ignore[union-attr]
+
+                # Simulate host sleep: wall clock jumps +45s while monotonic advances +1s
+                mono_now[0] += 1.0
+                wall_now[0] += 45.0
+                r2 = ref.refine("时钟漂移次句", session_key="sess-drift", fallback_context="drift-ctx-B")
+                self.assertEqual(r2.used_fallback, "")
+                pid2 = ref._worker.proc.pid  # type: ignore[union-attr]
+                self.assertNotEqual(pid2, pid1)
+            finally:
+                ref.close()
+
+            rpcs = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc"]
+            self.assertEqual([e for e in rpcs if e["method"] == "session/resume"], [])
+            prompts_sent = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
+            self.assertEqual(len(prompts_sent), 2)
+            self.assertIn("drift-ctx-B", prompts_sent[1])
+
+        # 3. Downstream microsecond race: worker dies AFTER _reap_unusable_worker_locked in refine()
+        #    but BEFORE _run_acp_session() checks it -> spawns w2 ONCE, never sends session/resume, runs cold session/new.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td)
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("竞态首句", session_key="sess-race-reap", fallback_context="race-ctx-C")
+                self.assertEqual(r1.used_fallback, "")
+                w1 = ref._worker
+                self.assertIsNotNone(w1)
+                assert w1 is not None
+                orig_reap = ref._reap_unusable_worker_locked
+                reap_calls = [0]
+
+                def _kill_after_first_check(*, agy_bin: str, workdir: Path):
+                    reap_calls[0] += 1
+                    w = orig_reap(agy_bin=agy_bin, workdir=workdir)
+                    if reap_calls[0] == 1 and w is w1:
+                        # Worker dies right between refine()'s pre-check and _run_acp_session()
+                        w1.stop(fast=True)
+                    return w
+
+                with patch.object(ref, "_reap_unusable_worker_locked", side_effect=_kill_after_first_check):
+                    r2 = ref.refine("竞态次句", session_key="sess-race-reap", fallback_context="race-ctx-C")
+                self.assertEqual(r2.used_fallback, "")
+            finally:
+                ref.close()
+
+            events = _read_jsonl(log_file)
+            spawns = [e for e in events if e.get("event") == "spawn"]
+            rpcs = [e for e in events if e.get("event") == "rpc"]
+            self.assertEqual(len(spawns), 2)
+            self.assertEqual([e for e in rpcs if e["method"] == "session/resume"], [])
+            prompts_sent = [e["params"]["prompt"][0]["text"] for e in rpcs if e["method"] == "session/prompt"]
+            self.assertEqual(len(prompts_sent), 2)
+            self.assertIn("race-ctx-C", prompts_sent[1])
+
+    def test_r1_p1_3_p1_4_session_close_protocol_tools_budget_and_latency(self) -> None:
+        """P1-3 + P1-4: Strict session/close ACK, tool/permission abort, shared budget cap, worker retirement & accurate latency_ms."""
+        # 1. sessionCapabilities.close = True works end-to-end
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="close_cap_true")
+            env["AGY_TEST_WRITE_STORAGE"] = "1"
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", session_max_turns=1, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("布尔真能力首句", session_key="sess-bool-true")
+                self.assertEqual(r1.used_fallback, "")
+                sid1 = ref._threads[("sess-bool-true", "agent")].conversation_id
+                iso_app = ref._get_iso_app_dir()
+                assert iso_app is not None
+                r2 = ref.refine("布尔真能力次句", session_key="sess-bool-true")
+                self.assertEqual(r2.used_fallback, "")
+                self.assertFalse((iso_app / "brain" / sid1).exists())
+            finally:
+                ref.close()
+
+        # 2. Malformed session/close ACK (missing 'result') & tool_call / tool_call_update / session/request_permission
+        #    MUST fail closed: never hot-delete AND immediately retire/kill worker.
+        for scen in (
+            "session_close_malformed_no_result",
+            "session_close_tool_call",
+            "session_close_tool_call_update",
+            "session_close_request_permission",
+        ):
+            with self.subTest(scenario=scen), tempfile.TemporaryDirectory() as td:
+                rt_dir, _, env = self._setup_fake_env(td, scenario=scen)
+                env["AGY_TEST_WRITE_STORAGE"] = "1"
+                ref = AgyRefiner(
+                    Config(refiner=RefinerConfig(provider="agy", session_max_turns=1, include_git_status=False)),
+                    env=env,
+                    runtime_dir=rt_dir,
+                )
+                try:
+                    r1 = ref.refine("关闭校验首句", session_key="sess-close-guard")
+                    self.assertEqual(r1.used_fallback, "")
+                    sid1 = ref._threads[("sess-close-guard", "agent")].conversation_id
+                    w1 = ref._worker
+                    self.assertIsNotNone(w1)
+                    assert w1 is not None
+
+                    # Direct check: _close_session_on_worker returns (closed_ok=False, retire_worker=True)
+                    closed_ok, retire_w = ref._close_session_on_worker(
+                        w1, sid1, deadline=time.monotonic() + 2.0
+                    )
+                    self.assertFalse(closed_ok)
+                    self.assertTrue(retire_w)
+
+                    # End-to-end rotation retires worker and does NOT invoke _hot_clean_session_files
+                    with patch(
+                        "agent_voice_input.refiner_agy._hot_clean_session_files",
+                        side_effect=AssertionError("must never hot-delete on malformed/tool session/close"),
+                    ):
+                        r2 = ref.refine("关闭校验次句", session_key="sess-close-guard")
+                    self.assertEqual(r2.used_fallback, "")
+                    self.assertIsNone(ref._worker)
+                finally:
+                    ref.close()
+
+        # 3. session_close_hang respects overall_deadline (NOT 2.5s!), retires hung worker, and settles latency_ms accurately
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td, scenario="session_close_hang")
+            env["AGY_TEST_WRITE_STORAGE"] = "1"
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", timeout_sec=5.0, session_max_turns=1, include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("挂起关闭首句", session_key="sess-close-hang")
+                self.assertEqual(r1.used_fallback, "")
+                self.assertIsNotNone(ref._worker)
+
+                # Tighten turn budget to 0.35s so session/close is strictly capped well below 2.5s
+                ref.cfg.refiner.timeout_sec = 0.35
+                t0 = time.monotonic()
+                r2 = ref.refine("挂起关闭次句", session_key="sess-close-hang")
+                elapsed = time.monotonic() - t0
+                self.assertEqual(r2.used_fallback, "")
+                self.assertLess(elapsed, 1.5, f"session_close_hang exceeded bounded budget: {elapsed:.3f}s")
+                self.assertGreaterEqual(r2.latency_ms, 200, f"latency_ms missed hot-cleanup wait: {r2.latency_ms}")
+                self.assertIsNone(ref._worker, "timed-out session/close must retire uncertain worker")
+            finally:
+                ref.close()
+
+        # 4. Multiple retired sessions share ONE single deadline; insufficient remaining budget skips without killing worker
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, log_file, env = self._setup_fake_env(td, scenario="session_close_slow_200ms")
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                r1 = ref.refine("共享预算首句", session_key="sess-shared-dl")
+                self.assertEqual(r1.used_fallback, "")
+                w = ref._worker
+                self.assertIsNotNone(w)
+                assert w is not None
+
+                # Low remaining budget (< _AGY_HOT_CLEANUP_MIN_BUDGET_SEC): skips immediately, 0 RPCs, worker kept
+                ref._queue_retired_sid("old-skip-1")
+                self.assertTrue(
+                    ref._drain_retired_sessions_on_worker(
+                        w, deadline=time.monotonic() + (_AGY_HOT_CLEANUP_MIN_BUDGET_SEC * 0.5)
+                    )
+                )
+                self.assertTrue(w.is_alive())
+                rpcs_before = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc" and e["method"] == "session/close"]
+                self.assertEqual(len(rpcs_before), 0)
+
+                # Queue 4 sessions at 220ms each under a 0.55s shared budget -> executes at most 2, stops cleanly before 3rd
+                for idx in range(4):
+                    ref._queue_retired_sid(f"old-batch-{idx}")
+                t_b = time.monotonic()
+                ok_batch = ref._drain_retired_sessions_on_worker(w, deadline=t_b + 0.55)
+                elapsed_b = time.monotonic() - t_b
+                self.assertTrue(ok_batch)
+                self.assertTrue(w.is_alive())
+                self.assertLess(elapsed_b, 0.9)
+                rpcs_after = [e for e in _read_jsonl(log_file) if e.get("event") == "rpc" and e["method"] == "session/close"]
+                self.assertGreaterEqual(len(rpcs_after), 1)
+                self.assertLessEqual(len(rpcs_after), 2)
+            finally:
+                ref.close()
+
+    def test_r1_p2_1_p2_3_p2_4_sid_strict_hot_clean_errors_and_doctor_hints(self) -> None:
+        """P2-1 raw SID rejection, P2-3 hot-clean OSError accounting & summary log, P2-4 doctor/setup hints."""
+        # P2-1: Raw sessionId with trailing newline or spaces is rejected without silent .strip() caching
+        for scen in ("invalid_sid_newline", "invalid_sid_spaces"):
+            with self.subTest(scenario=scen), tempfile.TemporaryDirectory() as td:
+                rt_dir, _, env = self._setup_fake_env(td, scenario=scen)
+                ref = AgyRefiner(
+                    Config(refiner=RefinerConfig(provider="agy", max_retries=0, include_git_status=False)),
+                    env=env,
+                    runtime_dir=rt_dir,
+                )
+                try:
+                    res = ref.refine("非法会话号测试", session_key="sess-bad-sid")
+                    self.assertEqual(res.used_fallback, "asr_draft")
+                    self.assertIn("invalid sessionId", res.warning)
+                    self.assertEqual(ref._threads[("sess-bad-sid", "agent")].conversation_id, "")
+                finally:
+                    ref.close()
+
+        # P2-3: _hot_clean_session_files distinguishes FileNotFoundError (0) vs PermissionError (>0) on lstat,
+        #       and cold cleanup / close emits one redacted summary INFO log when > 0.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing_app = root / "missing_app"
+            self.assertEqual(_hot_clean_session_files(missing_app, "valid-sid-1"), 0)
+            with patch("agent_voice_input.refiner_agy.os.lstat", side_effect=PermissionError("lstat denied")):
+                self.assertEqual(_hot_clean_session_files(root, "valid-sid-1"), 1)
+
+            rt_dir, _, env = self._setup_fake_env(td)
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            try:
+                ref._hot_clean_skipped_errors = 3
+                with self.assertLogs("agent_voice_input.refiner_agy", level="INFO") as cm_sum:
+                    ref._cold_clean_after_worker_stop()
+                self.assertIn("agy hot cleanup deferred 3 file error(s) prior to cold cleanup", "\n".join(cm_sum.output))
+                self.assertEqual(ref._hot_clean_skipped_errors, 0)
+            finally:
+                ref.close()
+
+        # P2-4: Static doctor hints agy >= 1.6.7 & doctor --ping (zero subprocesses); ping fix hints & init template aligned
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_agy = _make_fake_agy(root / "bin")
+            env = {"HOME": str(root), "PATH": str(root / "bin"), "AGENT_VOICE_INPUT_RUNTIME_DIR": str(root / "rt")}
+            cfg = Config(refiner=RefinerConfig(provider="agy"))
+            buf = io.StringIO()
+            with (
+                patch.object(sys, "stdout", buf),
+                patch.object(cli_doctor, "_doctor_check_platform", lambda _st: None),
+                patch.object(cli_doctor, "_doctor_check_daemon_and_session", lambda _st: None),
+                patch("subprocess.Popen", side_effect=AssertionError("static doctor must not spawn subprocess")),
+                patch("subprocess.run", side_effect=AssertionError("static doctor must not spawn subprocess")),
+            ):
+                cli_doctor._cmd_doctor(cfg, env, as_json=False, ping=False, remote_ping=False)
+            out = buf.getvalue()
+            self.assertIn("agy >= 1.6.7", out)
+            self.assertIn("doctor --ping", out)
+            self.assertIn(str(fake_agy), out)
+
+            hint_up = cli_doctor._ping_failure_fix_hint(
+                "FAIL (12ms: agy CLI version is too old; upgrade to agy >= 1.6.7)",
+                provider="agy",
+                env=env,
+                cfg=cfg,
+            )
+            self.assertIsNotNone(hint_up)
+            assert hint_up is not None
+            self.assertIn("agy >= 1.6.7", hint_up)
+
+            hint_auth = cli_doctor._ping_failure_fix_hint(
+                "FAIL (12ms: agy authentication required (code=-32000; run 'agy login'))",
+                provider="agy",
+                env=env,
+                cfg=cfg,
+            )
+            self.assertIsNotNone(hint_auth)
+            assert hint_auth is not None
+            self.assertIn("agy login", hint_auth)
+
+            init_toml = cli_setup._render_init_config_toml(refiner_provider="agy")
+            self.assertIn("agy >= 1.6.7", init_toml)
+            self.assertIn("doctor --ping", init_toml)
 
 
 if __name__ == "__main__":
