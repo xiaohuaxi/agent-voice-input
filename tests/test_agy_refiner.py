@@ -267,6 +267,12 @@ FAKE_AGY_SCRIPT = textwrap.dedent(
             if scenario == "session_close_malformed_no_result":
                 _send({{"jsonrpc": "2.0", "id": mid}})
                 continue
+            if scenario == "session_close_result_false":
+                _send({{"jsonrpc": "2.0", "id": mid, "result": False}})
+                continue
+            if scenario == "session_close_result_null":
+                _send({{"jsonrpc": "2.0", "id": mid, "result": None}})
+                continue
             if scenario == "session_close_tool_call":
                 _send({{
                     "jsonrpc": "2.0",
@@ -5857,16 +5863,23 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                 self.assertFalse(iso_a.exists())
                 self.assertEqual(outside_tok.read_text(encoding="utf-8"), "EXTERNAL_TOKEN_MUST_SURVIVE")
 
-                # Case B: iso_root itself is a real symlink to a dir containing avi-iso/antigravity-oauth-token
+                # Case B: iso_root itself is a real symlink to a dir containing avi-iso/antigravity-oauth-token + brain/
                 outside_root = root / "outside_root_target"
-                (outside_root / _AGY_ISO_APP_DIR_NAME).mkdir(parents=True)
+                (outside_root / _AGY_ISO_APP_DIR_NAME / "brain").mkdir(parents=True)
                 outside_nested_tok = outside_root / _AGY_ISO_APP_DIR_NAME / _AGY_OAUTH_TOKEN_NAME
                 outside_nested_tok.write_text("NESTED_EXTERNAL_SURVIVE", encoding="utf-8")
+                outside_brain_file = outside_root / _AGY_ISO_APP_DIR_NAME / "brain" / "keep.txt"
+                outside_brain_file.write_text("BRAIN_SURVIVE", encoding="utf-8")
                 iso_b_link = root / "iso_b_link"
                 os.symlink(str(outside_root), str(iso_b_link))
+                # P2-3: _cold_clean_iso_app_dir checks BOTH iso_root (parent) and avi-iso before touching anything
+                _cold_clean_iso_app_dir(iso_b_link / _AGY_ISO_APP_DIR_NAME)
+                self.assertEqual(outside_nested_tok.read_text(encoding="utf-8"), "NESTED_EXTERNAL_SURVIVE")
+                self.assertEqual(outside_brain_file.read_text(encoding="utf-8"), "BRAIN_SURVIVE")
                 _destroy_iso_dir(iso_b_link, None, context="close")
                 self.assertFalse(os.path.lexists(iso_b_link))
                 self.assertEqual(outside_nested_tok.read_text(encoding="utf-8"), "NESTED_EXTERNAL_SURVIVE")
+                self.assertEqual(outside_brain_file.read_text(encoding="utf-8"), "BRAIN_SURVIVE")
 
             # P1-5: _remove_isolated_oauth_token does NOT log removal when unlink fails with PermissionError
             perm_app = root / "perm_app"
@@ -6222,6 +6235,358 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             finally:
                 ref.close()
 
+    def test_r2_p1_1_async_evict_stop_outcome_barriers(self) -> None:
+        """R2 P1-1: Barrier-controlled real evict_connections() interleavings with next turn, close(), inline fallback, and late iso1."""
+        # 1. Next turn holds _worker_lock waiting for bg stop; bg stop() returns False
+        #    -> old dir sentinel survives untouched (neither cold-cleaned nor destroyed), new worker gets fresh iso dir.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            env["AGY_TEST_WRITE_STORAGE"] = "1"
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            real_w1_stop = None
+            stop_entered = threading.Event()
+            stop_release = threading.Event()
+            wait_entered = threading.Event()
+            try:
+                r1 = ref.refine("交错未确认首句", session_key="sess-r2-b1")
+                self.assertEqual(r1.used_fallback, "")
+                w1 = ref._worker
+                iso1 = ref._iso_root
+                self.assertIsNotNone(w1)
+                self.assertIsNotNone(iso1)
+                assert w1 is not None and iso1 is not None
+                sentinel1 = iso1 / _AGY_ISO_APP_DIR_NAME / "conversation_summaries.db"
+                sentinel1.write_bytes(b"live-child-sentinel-b1")
+                sib_lock1 = iso1.parent / f"{iso1.name}{_AGY_ISO_LOCK_SUFFIX}"
+                self.assertTrue(sib_lock1.is_file())
+
+                real_w1_stop = w1.stop
+
+                def _gated_stop_false(*, fast: bool = False) -> bool:
+                    stop_entered.set()
+                    stop_release.wait(timeout=5.0)
+                    return False
+
+                orig_wait = ref._wait_bg_stop_threads
+
+                def _spy_wait(*args, **kwargs) -> bool:
+                    wait_entered.set()
+                    return orig_wait(*args, **kwargs)
+
+                t2_res: list[Any] = []
+                t2_err: list[BaseException] = []
+
+                def _run_turn2() -> None:
+                    try:
+                        t2_res.append(ref.refine("交错未确认次句", session_key="sess-r2-b1"))
+                    except BaseException as exc:
+                        t2_err.append(exc)
+
+                with (
+                    patch.object(w1, "stop", side_effect=_gated_stop_false),
+                    patch.object(ref, "_wait_bg_stop_threads", side_effect=_spy_wait),
+                ):
+                    self.assertEqual(ref.evict_connections(), 1)
+                    self.assertTrue(stop_entered.wait(timeout=5.0))
+                    t2 = threading.Thread(target=_run_turn2, daemon=True)
+                    t2.start()
+                    self.assertTrue(wait_entered.wait(timeout=5.0))
+                    # Turn 2 deterministically holds _worker_lock while waiting on the bg stop thread
+                    self.assertFalse(ref._worker_lock.acquire(blocking=False))
+                    stop_release.set()
+                    t2.join(timeout=10.0)
+                    self.assertFalse(t2.is_alive())
+
+                self.assertEqual(t2_err, [])
+                self.assertEqual(len(t2_res), 1)
+                self.assertEqual(t2_res[0].used_fallback, "")
+                iso2 = ref._iso_root
+                self.assertIsNotNone(iso2)
+                assert iso2 is not None
+                self.assertNotEqual(iso2, iso1)
+                # Old iso1 & sentinel & sibling lock MUST remain intact (detached, never cold-cleaned or destroyed)
+                self.assertTrue(iso1.is_dir())
+                self.assertTrue(sentinel1.is_file())
+                self.assertEqual(sentinel1.read_bytes(), b"live-child-sentinel-b1")
+                self.assertTrue(sib_lock1.is_file())
+            finally:
+                stop_release.set()
+                if real_w1_stop is not None:
+                    real_w1_stop(fast=True)
+                ref.close()
+            # Closing ref destroyed iso2 while leaving detached iso1 untouched
+            self.assertFalse(iso2.exists())
+            self.assertTrue(iso1.is_dir())
+            self.assertTrue(sentinel1.is_file())
+
+        # 2. close() sets _closed and waits on bg stop; bg stop() returns False
+        #    -> close() ONLY detaches iso1 and does NOT destroy it.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            env["AGY_TEST_WRITE_STORAGE"] = "1"
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            real_w1_stop = None
+            stop_entered = threading.Event()
+            stop_release = threading.Event()
+            close_waiting = threading.Event()
+            try:
+                r1 = ref.refine("关闭交错未确认首句", session_key="sess-r2-b2")
+                self.assertEqual(r1.used_fallback, "")
+                w1 = ref._worker
+                iso1 = ref._iso_root
+                self.assertIsNotNone(w1)
+                self.assertIsNotNone(iso1)
+                assert w1 is not None and iso1 is not None
+                sentinel1 = iso1 / _AGY_ISO_APP_DIR_NAME / "conversation_summaries.db"
+                sentinel1.write_bytes(b"live-child-sentinel-b2")
+                sib_lock1 = iso1.parent / f"{iso1.name}{_AGY_ISO_LOCK_SUFFIX}"
+
+                real_w1_stop = w1.stop
+
+                def _gated_stop_false_close(*, fast: bool = False) -> bool:
+                    # Simulate worker removing itself from _active_procs while process tree stays alive
+                    w1._on_stopped(w1.tree)
+                    stop_entered.set()
+                    stop_release.wait(timeout=5.0)
+                    return False
+
+                orig_wait = ref._wait_bg_stop_threads
+
+                def _spy_wait_close(*args, **kwargs) -> bool:
+                    close_waiting.set()
+                    return orig_wait(*args, **kwargs)
+
+                with (
+                    patch.object(w1, "stop", side_effect=_gated_stop_false_close),
+                    patch.object(ref, "_wait_bg_stop_threads", side_effect=_spy_wait_close),
+                ):
+                    self.assertEqual(ref.evict_connections(), 1)
+                    self.assertTrue(stop_entered.wait(timeout=5.0))
+                    t_close = threading.Thread(target=ref.close, daemon=True)
+                    t_close.start()
+                    self.assertTrue(close_waiting.wait(timeout=5.0))
+                    self.assertTrue(ref._closed)
+                    self.assertTrue(t_close.is_alive())
+                    stop_release.set()
+                    t_close.join(timeout=10.0)
+                    self.assertFalse(t_close.is_alive())
+
+                self.assertIsNone(ref._iso_root)
+                self.assertIsNone(ref._iso_lock)
+                self.assertEqual(len(ref._bg_stop_threads), 0)
+                self.assertTrue(iso1.is_dir())
+                self.assertTrue(sentinel1.is_file())
+                self.assertEqual(sentinel1.read_bytes(), b"live-child-sentinel-b2")
+                self.assertTrue(sib_lock1.is_file())
+            finally:
+                stop_release.set()
+                if real_w1_stop is not None:
+                    real_w1_stop(fast=True)
+                ref.close()
+
+        # 3. Same contention interleaving as (1), but bg stop() returns True
+        #    -> next turn performs cold cleanup and reuses the exact same iso1 directory.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            env["AGY_TEST_WRITE_STORAGE"] = "1"
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            stop_entered = threading.Event()
+            stop_release = threading.Event()
+            wait_entered = threading.Event()
+            try:
+                r1 = ref.refine("交错确认退出首句", session_key="sess-r2-b3")
+                self.assertEqual(r1.used_fallback, "")
+                w1 = ref._worker
+                iso1 = ref._iso_root
+                self.assertIsNotNone(w1)
+                self.assertIsNotNone(iso1)
+                assert w1 is not None and iso1 is not None
+                stale_marker = iso1 / _AGY_ISO_APP_DIR_NAME / "log" / "stale_before_cold.txt"
+                stale_marker.parent.mkdir(parents=True, exist_ok=True)
+                stale_marker.write_text("MUST_BE_COLD_CLEANED", encoding="utf-8")
+
+                real_w1_stop = w1.stop
+
+                def _gated_stop_true(*, fast: bool = False) -> bool:
+                    stop_entered.set()
+                    stop_release.wait(timeout=5.0)
+                    return real_w1_stop(fast=fast)
+
+                orig_wait = ref._wait_bg_stop_threads
+
+                def _spy_wait_true(*args, **kwargs) -> bool:
+                    wait_entered.set()
+                    return orig_wait(*args, **kwargs)
+
+                t2_res: list[Any] = []
+                t2_err: list[BaseException] = []
+
+                def _run_turn2_true() -> None:
+                    try:
+                        t2_res.append(ref.refine("交错确认退出次句", session_key="sess-r2-b3"))
+                    except BaseException as exc:
+                        t2_err.append(exc)
+
+                with (
+                    patch.object(w1, "stop", side_effect=_gated_stop_true),
+                    patch.object(ref, "_wait_bg_stop_threads", side_effect=_spy_wait_true),
+                ):
+                    self.assertEqual(ref.evict_connections(), 1)
+                    self.assertTrue(stop_entered.wait(timeout=5.0))
+                    t2 = threading.Thread(target=_run_turn2_true, daemon=True)
+                    t2.start()
+                    self.assertTrue(wait_entered.wait(timeout=5.0))
+                    self.assertFalse(ref._worker_lock.acquire(blocking=False))
+                    stop_release.set()
+                    t2.join(timeout=10.0)
+                    self.assertFalse(t2.is_alive())
+
+                self.assertEqual(t2_err, [])
+                self.assertEqual(len(t2_res), 1)
+                self.assertEqual(t2_res[0].used_fallback, "")
+                self.assertEqual(ref._iso_root, iso1)
+                self.assertFalse(ref._cold_clean_pending)
+                self.assertFalse(stale_marker.exists())
+            finally:
+                stop_release.set()
+                ref.close()
+            self.assertFalse(iso1.exists())
+
+        # 4. Inline fallback when evict thread creation fails & stop() returns False:
+        #    detaches iso1 immediately, clears _cold_clean_pending, preserves sentinel, and allocates iso2 on next turn.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            env["AGY_TEST_WRITE_STORAGE"] = "1"
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            real_w1_stop = None
+            try:
+                r1 = ref.refine("同步回退未确认首句", session_key="sess-r2-inline")
+                self.assertEqual(r1.used_fallback, "")
+                w1 = ref._worker
+                iso1 = ref._iso_root
+                self.assertIsNotNone(w1)
+                self.assertIsNotNone(iso1)
+                assert w1 is not None and iso1 is not None
+                sentinel1 = iso1 / _AGY_ISO_APP_DIR_NAME / "conversation_summaries.db"
+                sentinel1.write_bytes(b"inline-fallback-sentinel")
+                real_w1_stop = w1.stop
+
+                orig_thread_start = threading.Thread.start
+
+                def _fail_evict_thread(th_self: threading.Thread) -> None:
+                    if th_self.name == "avi-agy-evict":
+                        raise RuntimeError("simulated thread exhaustion")
+                    return orig_thread_start(th_self)
+
+                with (
+                    patch.object(w1, "stop", return_value=False),
+                    patch.object(threading.Thread, "start", new=_fail_evict_thread),
+                ):
+                    self.assertEqual(ref.evict_connections(), 1)
+
+                self.assertIsNone(ref._iso_root)
+                self.assertFalse(ref._cold_clean_pending)
+                self.assertEqual(len(ref._bg_stop_entries), 0)
+                self.assertEqual(len(ref._bg_stop_threads), 0)
+                self.assertTrue(sentinel1.is_file())
+                self.assertEqual(sentinel1.read_bytes(), b"inline-fallback-sentinel")
+
+                r2 = ref.refine("同步回退后分配新目录", session_key="sess-r2-inline")
+                self.assertEqual(r2.used_fallback, "")
+                iso2 = ref._iso_root
+                self.assertIsNotNone(iso2)
+                assert iso2 is not None
+                self.assertNotEqual(iso2, iso1)
+                self.assertTrue(sentinel1.is_file())
+            finally:
+                if real_w1_stop is not None:
+                    real_w1_stop(fast=True)
+                ref.close()
+
+        # 5. Late completion (confirmed_dead=False) of an older detached iso1 NEVER taints or detaches the new iso2.
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir, _, env = self._setup_fake_env(td)
+            env["AGY_TEST_WRITE_STORAGE"] = "1"
+            ref = AgyRefiner(
+                Config(refiner=RefinerConfig(provider="agy", include_git_status=False)),
+                env=env,
+                runtime_dir=rt_dir,
+            )
+            real_w1_stop = None
+            stop_entered = threading.Event()
+            stop_release = threading.Event()
+            try:
+                r1 = ref.refine("迟到旧目录隔离首句", session_key="sess-r2-late")
+                self.assertEqual(r1.used_fallback, "")
+                w1 = ref._worker
+                iso1 = ref._iso_root
+                self.assertIsNotNone(w1)
+                self.assertIsNotNone(iso1)
+                assert w1 is not None and iso1 is not None
+                sentinel1 = iso1 / _AGY_ISO_APP_DIR_NAME / "conversation_summaries.db"
+                sentinel1.write_bytes(b"late-iso1-sentinel")
+                real_w1_stop = w1.stop
+
+                def _slow_stop_false(*, fast: bool = False) -> bool:
+                    stop_entered.set()
+                    stop_release.wait(timeout=5.0)
+                    return False
+
+                orig_wait = ref._wait_bg_stop_threads
+
+                def _short_timeout_wait(*, timeout_sec: float = 2.0, iso_root: Path | None = None, join_all: bool = False) -> bool:
+                    return orig_wait(timeout_sec=0.05, iso_root=iso_root, join_all=join_all)
+
+                with patch.object(w1, "stop", side_effect=_slow_stop_false):
+                    self.assertEqual(ref.evict_connections(), 1)
+                    self.assertTrue(stop_entered.wait(timeout=5.0))
+                    with patch.object(ref, "_wait_bg_stop_threads", side_effect=_short_timeout_wait):
+                        r2 = ref.refine("超时切到新目录", session_key="sess-r2-late")
+                self.assertEqual(r2.used_fallback, "")
+                iso2 = ref._iso_root
+                self.assertIsNotNone(iso2)
+                assert iso2 is not None
+                self.assertNotEqual(iso2, iso1)
+
+                # Now release late iso1 stop thread (returning False) and wait until it finishes
+                stop_release.set()
+                dl_bg = time.monotonic() + 5.0
+                while time.monotonic() < dl_bg:
+                    with ref._state_lock:
+                        if not ref._bg_stop_threads and not ref._bg_stop_entries:
+                            break
+                    time.sleep(0.01)
+                self.assertEqual(len(ref._bg_stop_threads), 0)
+                # iso2 MUST still be owned and untouched by late iso1 failure!
+                self.assertEqual(ref._iso_root, iso2)
+                self.assertTrue(ref._wait_bg_stop_threads(timeout_sec=1.0, iso_root=iso2))
+                self.assertTrue(sentinel1.is_file())
+            finally:
+                stop_release.set()
+                if real_w1_stop is not None:
+                    real_w1_stop(fast=True)
+                ref.close()
+            # close() cleanly destroys iso2 while detached iso1 stays untouched
+            self.assertFalse(iso2.exists())
+            self.assertTrue(iso1.is_dir())
+            self.assertTrue(sentinel1.is_file())
+
     def test_r1_p1_1_dead_and_drifted_worker_never_sends_session_resume(self) -> None:
         """P1-1: Exited, clock-drifted, or mid-window-dead worker triggers cold rebuild with session/new and ZERO session/resume."""
         # 1. Idle worker exits naturally between Turn 1 and Turn 2
@@ -6334,32 +6699,42 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             self.assertIn("race-ctx-C", prompts_sent[1])
 
     def test_r1_p1_3_p1_4_session_close_protocol_tools_budget_and_latency(self) -> None:
-        """P1-3 + P1-4: Strict session/close ACK, tool/permission abort, shared budget cap, worker retirement & accurate latency_ms."""
-        # 1. sessionCapabilities.close = True works end-to-end
-        with tempfile.TemporaryDirectory() as td:
-            rt_dir, log_file, env = self._setup_fake_env(td, scenario="close_cap_true")
-            env["AGY_TEST_WRITE_STORAGE"] = "1"
-            ref = AgyRefiner(
-                Config(refiner=RefinerConfig(provider="agy", session_max_turns=1, include_git_status=False)),
-                env=env,
-                runtime_dir=rt_dir,
-            )
-            try:
-                r1 = ref.refine("布尔真能力首句", session_key="sess-bool-true")
-                self.assertEqual(r1.used_fallback, "")
-                sid1 = ref._threads[("sess-bool-true", "agent")].conversation_id
-                iso_app = ref._get_iso_app_dir()
-                assert iso_app is not None
-                r2 = ref.refine("布尔真能力次句", session_key="sess-bool-true")
-                self.assertEqual(r2.used_fallback, "")
-                self.assertFalse((iso_app / "brain" / sid1).exists())
-            finally:
-                ref.close()
+        """P1-3 + P1-4 + R2 P2-1/P2-2: Strict session/close ACK (Mapping|None), tool/permission abort, shared budget cap, worker retirement & accurate latency_ms."""
+        # 1. Valid session/close ACKs (sessionCapabilities.close = True with {} result, and JSON-RPC null result)
+        #    trigger exactly one _hot_clean_session_files call targeting sid1 and keep worker healthy.
+        for scen in ("close_cap_true", "session_close_result_null"):
+            with self.subTest(valid_ack_scenario=scen), tempfile.TemporaryDirectory() as td:
+                rt_dir, _, env = self._setup_fake_env(td, scenario=scen)
+                env["AGY_TEST_WRITE_STORAGE"] = "1"
+                ref = AgyRefiner(
+                    Config(refiner=RefinerConfig(provider="agy", session_max_turns=1, include_git_status=False)),
+                    env=env,
+                    runtime_dir=rt_dir,
+                )
+                try:
+                    r1 = ref.refine("合法关闭首句", session_key="sess-valid-ack")
+                    self.assertEqual(r1.used_fallback, "")
+                    sid1 = ref._threads[("sess-valid-ack", "agent")].conversation_id
+                    iso_app = ref._get_iso_app_dir()
+                    assert iso_app is not None
+                    with patch(
+                        "agent_voice_input.refiner_agy._hot_clean_session_files",
+                        wraps=_hot_clean_session_files,
+                    ) as hot_clean:
+                        r2 = ref.refine("合法关闭次句", session_key="sess-valid-ack")
+                    self.assertEqual(r2.used_fallback, "")
+                    hot_clean.assert_called_once_with(iso_app, sid1)
+                    self.assertIsNotNone(ref._worker)
+                    self.assertFalse((iso_app / "brain" / sid1).exists())
+                finally:
+                    ref.close()
 
-        # 2. Malformed session/close ACK (missing 'result') & tool_call / tool_call_update / session/request_permission
-        #    MUST fail closed: never hot-delete AND immediately retire/kill worker.
+        # 2. Malformed session/close ACK (missing 'result' or non-Mapping/non-null primitive {"result": false})
+        #    & tool_call / tool_call_update / session/request_permission MUST fail closed:
+        #    explicitly verify hot_clean.assert_not_called() (not swallowed by outer except) AND retire worker.
         for scen in (
             "session_close_malformed_no_result",
+            "session_close_result_false",
             "session_close_tool_call",
             "session_close_tool_call_update",
             "session_close_request_permission",
@@ -6387,13 +6762,14 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                     self.assertFalse(closed_ok)
                     self.assertTrue(retire_w)
 
-                    # End-to-end rotation retires worker and does NOT invoke _hot_clean_session_files
+                    # End-to-end rotation retires worker and NEVER invokes _hot_clean_session_files
                     with patch(
                         "agent_voice_input.refiner_agy._hot_clean_session_files",
-                        side_effect=AssertionError("must never hot-delete on malformed/tool session/close"),
-                    ):
+                        return_value=0,
+                    ) as hot_clean:
                         r2 = ref.refine("关闭校验次句", session_key="sess-close-guard")
                     self.assertEqual(r2.used_fallback, "")
+                    hot_clean.assert_not_called()
                     self.assertIsNone(ref._worker)
                 finally:
                     ref.close()
@@ -6526,6 +6902,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
             out = buf.getvalue()
             self.assertIn("agy >= 1.6.7", out)
             self.assertIn("doctor --ping", out)
+            self.assertIn("isolation flag compatibility", out)
             self.assertIn(str(fake_agy), out)
 
             hint_up = cli_doctor._ping_failure_fix_hint(

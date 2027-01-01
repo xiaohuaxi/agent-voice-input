@@ -4484,13 +4484,14 @@ class SleepHibernateResilienceTests(unittest.TestCase):
             def abort(self) -> None:
                 self.abort_calls += 1
 
-            def stop(self, *, fast: bool = False) -> None:
+            def stop(self, *, fast: bool = False) -> bool:
                 self.stop_calls.append(bool(fast))
                 self.stop_entered.set()
                 if self.stop_release is not None:
                     self.stop_released_cleanly = self.stop_release.wait(timeout=8.0)
                 self._alive = False
                 self.stop_done.set()
+                return True
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)

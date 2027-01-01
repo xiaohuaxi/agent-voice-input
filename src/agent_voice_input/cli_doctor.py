@@ -1937,7 +1937,7 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
             st.emit(
                 f"[refiner]   OK agy (model={st.eff_ref_model}, api={eff_ref_api}, "
                 f"effort={eff_ref_effort}, bin={agy_bin}{extra_tag}; "
-                "requires agy >= 1.6.7 — run 'doctor --ping' to verify version, auth, and live inference)"
+                "requires agy >= 1.6.7 — run 'doctor --ping' to verify isolation flag compatibility, auth, and live inference)"
             )
         else:
             detail = (

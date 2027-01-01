@@ -205,7 +205,6 @@ _AGY_HOT_CLEAN_PREFIX_DIRS: tuple[str, ...] = (
 )
 _AGY_HOT_CLEANUP_MAX_SEC: float = 2.5
 _AGY_HOT_CLEANUP_MIN_BUDGET_SEC: float = 0.15
-_AGY_SESSION_CLOSE_TIMEOUT_SEC: float = _AGY_HOT_CLEANUP_MAX_SEC
 _AGY_INSTANCE_SEQ_LOCK = threading.Lock()
 _AGY_INSTANCE_SEQ = 0
 
@@ -340,7 +339,7 @@ def _hot_clean_session_files(iso_app_dir: Path, sid: str) -> int:
 
 def _cold_clean_iso_app_dir(iso_app_dir: Path) -> None:
     """Clear session artifacts and isolated token inside ``iso_app_dir`` after worker exit."""
-    if not _is_real_nonlink_dir(iso_app_dir):
+    if not _is_real_nonlink_dir(iso_app_dir.parent) or not _is_real_nonlink_dir(iso_app_dir):
         return
 
     for sub in _AGY_COLD_CLEAN_DIRS:
@@ -1406,17 +1405,19 @@ class _AgyWorker:
             return not self.tree.is_alive()
 
 
+@dataclass(eq=False)
+class _BgStopEntry:
+    """Tracks one evicted-worker stop operation bound to its ``iso_root``."""
+
+    iso_root: Path | None
+    done: threading.Event = field(default_factory=threading.Event)
+    confirmed_dead: bool = False
+    thread: threading.Thread | None = None
+
+
 def _stop_worker_and_check_dead(worker: Any, *, fast: bool = False) -> bool:
-    """Stop ``worker`` and confirm whether its process tree exited (compatible with test doubles)."""
-    res = worker.stop(fast=fast)
-    if res is False:
-        return False
-    if res is True:
-        return True
-    tree = getattr(worker, "tree", None)
-    if tree is not None and callable(getattr(tree, "is_alive", None)):
-        return not tree.is_alive()
-    return True
+    """Stop ``worker`` and return ``True`` only when ``stop()`` explicitly confirms process-tree exit."""
+    return worker.stop(fast=fast) is True
 
 
 class _AgyRpcChannel:
@@ -1720,6 +1721,9 @@ class AgyRefiner(BaseRefiner):
         self._prewarm_active = 0
         self._prewarm_threads: set[threading.Thread] = set()
         self._bg_stop_threads: set[threading.Thread] = set()
+        self._bg_stop_entries: set[_BgStopEntry] = set()
+        self._unconfirmed_dead_iso_roots: set[Path] = set()
+        self._unconfirmed_dead_unknown_iso = False
 
     def _ensure_iso_instance_locked(
         self, workdir: Path
@@ -1757,6 +1761,10 @@ class AgyRefiner(BaseRefiner):
     ) -> tuple[Path, _zerokit_file_lock.FileLock]:
         with self._workdir_lock:
             return self._ensure_iso_instance_locked(workdir)
+
+    def _get_iso_root(self) -> Path | None:
+        with self._workdir_lock:
+            return self._iso_root
 
     def _get_iso_app_dir(self) -> Path | None:
         with self._workdir_lock:
@@ -1878,30 +1886,109 @@ class AgyRefiner(BaseRefiner):
         with self._state_lock:
             self._cold_clean_pending = False
 
-    def _wait_bg_stop_threads(self, *, timeout_sec: float = 2.0) -> bool:
-        """Wait up to a shared ``timeout_sec`` for background stop threads; return True iff all finished."""
+    @staticmethod
+    def _entry_applies_to_iso(entry_iso: Path | None, target_iso: Path | None) -> bool:
+        return target_iso is None or entry_iso is None or entry_iso == target_iso
+
+    def _is_iso_unconfirmed_locked(self, target_iso: Path | None) -> bool:
+        if self._unconfirmed_dead_unknown_iso:
+            return True
+        if target_iso is None:
+            return bool(self._unconfirmed_dead_iso_roots)
+        return target_iso in self._unconfirmed_dead_iso_roots
+
+    def _record_stop_outcome(
+        self,
+        iso_root: Path | None,
+        confirmed_dead: bool,
+        *,
+        stop_entry: _BgStopEntry | None = None,
+    ) -> None:
+        is_confirmed = confirmed_dead is True
         with self._state_lock:
-            bg_threads = list(self._bg_stop_threads)
+            if stop_entry is not None:
+                stop_entry.confirmed_dead = is_confirmed
+            if not is_confirmed:
+                if iso_root is not None:
+                    self._unconfirmed_dead_iso_roots.add(iso_root)
+                else:
+                    self._unconfirmed_dead_unknown_iso = True
+
+    def _wait_bg_stop_threads(
+        self,
+        *,
+        timeout_sec: float = 2.0,
+        iso_root: Path | None = None,
+        join_all: bool = False,
+    ) -> bool:
+        """Wait up to a shared ``timeout_sec`` for relevant background stops.
+
+        Returns ``True`` iff every stop affecting ``iso_root`` (or all stops when
+        ``iso_root is None``) finished within budget AND confirmed process-tree exit.
+        """
+        with self._state_lock:
+            entries = list(self._bg_stop_entries)
+            tracked_threads = {e.thread for e in entries if e.thread is not None}
+            extra_threads = [th for th in self._bg_stop_threads if th not in tracked_threads]
         cur = threading.current_thread()
         dl = time.monotonic() + max(0.0, float(timeout_sec))
-        all_done = True
-        for th in bg_threads:
+        target_ok = True
+
+        ordered_entries = [
+            e for e in entries if self._entry_applies_to_iso(e.iso_root, iso_root)
+        ]
+        if join_all:
+            ordered_entries.extend(
+                e for e in entries if not self._entry_applies_to_iso(e.iso_root, iso_root)
+            )
+
+        for entry in ordered_entries:
+            applies = self._entry_applies_to_iso(entry.iso_root, iso_root)
+            th = entry.thread
+            if th is cur:
+                continue
+            rem = max(0.0, dl - time.monotonic())
+            if not entry.done.wait(timeout=rem):
+                if applies:
+                    target_ok = False
+                continue
+            if th is not None and th.is_alive():
+                rem = max(0.0, dl - time.monotonic())
+                th.join(timeout=rem)
+                if th.is_alive() and applies:
+                    target_ok = False
+            if applies and not entry.confirmed_dead:
+                target_ok = False
+
+        for th in extra_threads:
             if th is not cur and th.is_alive():
                 rem = max(0.0, dl - time.monotonic())
                 th.join(timeout=rem)
                 if th.is_alive():
-                    all_done = False
-        return all_done
+                    target_ok = False
 
-    def _detach_iso_instance_dir(self) -> None:
+        with self._state_lock:
+            if self._is_iso_unconfirmed_locked(iso_root):
+                target_ok = False
+        return target_ok
+
+    def _detach_iso_instance_dir(self, *, expected_iso_root: Path | None = None) -> None:
         """Unbind current isolated dir without deleting it when worker exit could not be confirmed."""
         with self._workdir_lock:
+            if expected_iso_root is not None and self._iso_root != expected_iso_root:
+                return
             iso_root = self._iso_root
             iso_lock = self._iso_lock
             self._iso_root = None
             self._iso_lock = None
         with self._state_lock:
             self._cold_clean_pending = False
+            if iso_root is not None:
+                self._unconfirmed_dead_iso_roots.discard(iso_root)
+            if expected_iso_root is not None:
+                self._unconfirmed_dead_iso_roots.discard(expected_iso_root)
+            if expected_iso_root is None or iso_root is None:
+                self._unconfirmed_dead_unknown_iso = False
         if iso_root is not None:
             logger.warning(
                 "agy worker stop did not confirm exit; detaching isolated dir %s for later orphan cleanup",
@@ -1931,11 +2018,12 @@ class AgyRefiner(BaseRefiner):
         """Stop ``worker`` and either cold-clean (if confirmed dead) or detach iso dir (if stop timed out)."""
         confirmed_dead = _stop_worker_and_check_dead(worker, fast=fast)
         if clean_shared:
+            w_iso = getattr(worker, "iso_root", None)
             self._clear_all_thread_cids()
             if confirmed_dead:
                 self._cold_clean_after_worker_stop(clear_threads=False)
             else:
-                self._detach_iso_instance_dir()
+                self._detach_iso_instance_dir(expected_iso_root=w_iso)
         return confirmed_dead
 
     def _close_session_on_worker(
@@ -1950,7 +2038,7 @@ class AgyRefiner(BaseRefiner):
         """Issue bounded ACP ``session/close`` over the shared ``_AgyRpcChannel``.
 
         Returns ``(closed_ok, retire_worker)``:
-        - ``(True, False)``: server returned valid JSON-RPC ``result`` with no ``error``.
+        - ``(True, False)``: server returned a valid JSON-RPC ``result`` object (``Mapping``) or ``null`` with no ``error``.
         - ``(False, False)``: unsupported, insufficient budget before send, or clean JSON-RPC ``error``.
         - ``(False, True)``: timeout, malformed response, EOF/pipe error, mid-RPC cancel,
           or fail-closed tool/permission event — caller MUST immediately retire ``worker``.
@@ -1989,7 +2077,10 @@ class AgyRefiner(BaseRefiner):
         has_res = "result" in resp
         has_err = "error" in resp
         if has_res and not has_err:
-            return True, False
+            res_val = resp.get("result")
+            if isinstance(res_val, Mapping) or res_val is None:
+                return True, False
+            return False, True
         if has_err and not has_res:
             return False, False
         return False, True
@@ -2115,16 +2206,22 @@ class AgyRefiner(BaseRefiner):
             raise _AgyRpcError(f"agy unsafe CLI entry: {exc}", source="config") from None
 
         if iso_root_override is None:
-            bg_done = self._wait_bg_stop_threads(timeout_sec=2.0)
-            if not bg_done:
-                # Never cold-clean or reuse an isolated dir whose previous worker stop timed out.
-                self._clear_all_thread_cids()
-                self._detach_iso_instance_dir()
+            cur_iso = self._get_iso_root()
+            if cur_iso is not None:
+                bg_ok = self._wait_bg_stop_threads(timeout_sec=2.0, iso_root=cur_iso)
+                if not bg_ok:
+                    # Never cold-clean or reuse an isolated dir whose previous worker stop
+                    # timed out or failed to confirm process-tree exit.
+                    self._clear_all_thread_cids()
+                    self._detach_iso_instance_dir(expected_iso_root=cur_iso)
+                else:
+                    with self._state_lock:
+                        need_cold = self._cold_clean_pending
+                    if need_cold:
+                        self._cold_clean_after_worker_stop()
             else:
                 with self._state_lock:
-                    need_cold = self._cold_clean_pending
-                if need_cold:
-                    self._cold_clean_after_worker_stop()
+                    self._cold_clean_pending = False
             iso_root, iso_lock = self._get_iso_instance_for_workdir(workdir)
         else:
             iso_root = Path(os.path.abspath(str(iso_root_override)))
@@ -3580,33 +3677,59 @@ class AgyRefiner(BaseRefiner):
                 if thread_state is not None:
                     thread_state.lock.release()
 
-    def _reap_evicted_worker(self, worker: Any, *, do_abort: bool) -> None:
-        """Stop an evicted worker and cold-clean (or detach on stop timeout) when still owner of iso dir."""
+    def _reap_evicted_worker(
+        self,
+        worker: Any,
+        *,
+        do_abort: bool,
+        stop_entry: _BgStopEntry | None = None,
+    ) -> bool:
+        """Stop an evicted worker, persist its exit outcome, and clean or detach when still owner."""
+        w_iso: Path | None = getattr(worker, "iso_root", None)
+        confirmed_dead = False
         try:
-            if do_abort:
-                worker.abort()
-            confirmed_dead = _stop_worker_and_check_dead(worker, fast=True)
+            try:
+                if do_abort:
+                    worker.abort()
+                confirmed_dead = _stop_worker_and_check_dead(worker, fast=True)
+            except Exception:
+                confirmed_dead = False
+            # Persist stop outcome BEFORE attempting _worker_lock or checking _closed so a racing
+            # _spawn_worker() or close() never mistakes thread exit for confirmed process-tree exit.
+            self._record_stop_outcome(w_iso, confirmed_dead, stop_entry=stop_entry)
             if not self._closed and self._worker_lock.acquire(blocking=False):
                 try:
-                    w_iso = getattr(worker, "iso_root", None)
-                    with self._workdir_lock:
-                        cur_iso = self._iso_root
-                    same_iso = w_iso is None or cur_iso is None or cur_iso == w_iso
+                    cur_iso = self._get_iso_root()
+                    same_iso = w_iso is None or cur_iso == w_iso
                     with self._state_lock:
-                        can_clean = self._worker is None and not self._closed and same_iso
-                    if can_clean:
-                        if confirmed_dead:
+                        iso_unconfirmed = self._is_iso_unconfirmed_locked(cur_iso)
+                        can_act = (
+                            self._worker is None
+                            and not self._closed
+                            and same_iso
+                            and (iso_unconfirmed or not confirmed_dead or self._cold_clean_pending)
+                        )
+                    if can_act:
+                        if confirmed_dead and not iso_unconfirmed:
                             self._cold_clean_after_worker_stop()
                         else:
-                            self._detach_iso_instance_dir()
+                            self._detach_iso_instance_dir(expected_iso_root=w_iso)
                 finally:
                     self._worker_lock.release()
         except Exception:
             pass
+        finally:
+            if stop_entry is not None:
+                with self._state_lock:
+                    self._bg_stop_entries.discard(stop_entry)
+                    if stop_entry.thread is not None:
+                        self._bg_stop_threads.discard(stop_entry.thread)
+                    stop_entry.done.set()
+        return confirmed_dead
 
     def evict_connections(self) -> int:
         """Detach any idle (or background prewarming) reusable ``agy acp`` worker and reap asynchronously."""
-        reap_inline: tuple[_AgyWorker, bool] | None = None
+        reap_inline: tuple[_AgyWorker, bool, _BgStopEntry] | None = None
         with self._state_lock:
             self._cancel_idle_timer_locked()
             if self._worker is None or (self._worker_busy and not self._worker_is_prewarm):
@@ -3616,25 +3739,34 @@ class AgyRefiner(BaseRefiner):
             was_prewarm = self._worker_is_prewarm
             self._cold_clean_pending = True
             self._clear_all_thread_cids()
+            entry = _BgStopEntry(iso_root=getattr(worker, "iso_root", None))
+            self._bg_stop_entries.add(entry)
             if self._closed:
-                reap_inline = (worker, was_prewarm)
+                reap_inline = (worker, was_prewarm, entry)
             else:
-                def _reap(w: _AgyWorker = worker, do_abort: bool = was_prewarm) -> None:
+                def _reap(
+                    w: _AgyWorker = worker,
+                    do_abort: bool = was_prewarm,
+                    stop_entry: _BgStopEntry = entry,
+                ) -> None:
                     try:
-                        self._reap_evicted_worker(w, do_abort=do_abort)
+                        self._reap_evicted_worker(w, do_abort=do_abort, stop_entry=stop_entry)
                     finally:
                         with self._state_lock:
                             self._bg_stop_threads.discard(threading.current_thread())
 
                 th = threading.Thread(target=_reap, name="avi-agy-evict", daemon=True)
+                entry.thread = th
+                self._bg_stop_threads.add(th)
                 try:
                     th.start()
-                    self._bg_stop_threads.add(th)
                 except Exception:
-                    reap_inline = (worker, was_prewarm)
+                    self._bg_stop_threads.discard(th)
+                    entry.thread = None
+                    reap_inline = (worker, was_prewarm, entry)
         if reap_inline is not None:
-            w_in, do_abort_in = reap_inline
-            self._reap_evicted_worker(w_in, do_abort=do_abort_in)
+            w_in, do_abort_in, entry_in = reap_inline
+            self._reap_evicted_worker(w_in, do_abort=do_abort_in, stop_entry=entry_in)
         return 1
 
     def close(self) -> None:
@@ -3644,7 +3776,6 @@ class AgyRefiner(BaseRefiner):
             worker = self._worker
             self._worker = None
             prewarm_threads = list(self._prewarm_threads)
-            bg_stop_threads = list(self._bg_stop_threads)
         all_dead = True
         if worker is not None:
             worker.abort()
@@ -3663,16 +3794,14 @@ class AgyRefiner(BaseRefiner):
                 th.join(timeout=1.0)
                 if th.is_alive():
                     all_dead = False
-        bg_dl = time.monotonic() + 2.0
-        for th in bg_stop_threads:
-            if th is not cur and th.is_alive():
-                rem = max(0.0, bg_dl - time.monotonic())
-                th.join(timeout=rem)
-                if th.is_alive():
-                    all_dead = False
+        cur_iso = self._get_iso_root()
+        bg_ok = self._wait_bg_stop_threads(timeout_sec=2.0, iso_root=cur_iso, join_all=True)
         self._flush_hot_clean_error_summary(context="close")
         self._clear_all_thread_cids()
-        if all_dead:
+        if all_dead and bg_ok:
             self._destroy_iso_instance_dir()
         else:
             self._detach_iso_instance_dir()
+        with self._state_lock:
+            self._unconfirmed_dead_iso_roots.clear()
+            self._unconfirmed_dead_unknown_iso = False
