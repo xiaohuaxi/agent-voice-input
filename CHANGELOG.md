@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0] - 2027-01-01
+
 ### Changed
 - **`agy` per-instance isolated storage, hot/cold cleanup & `gemini-4-hydrogen` default text refiner model (`refiner_agy.py`, `_os_compat.py`, `config.py`, `hud.py`)**:
   - **Per-instance isolated storage & sibling `<id>.lock` (`agy >= 1.6.7` required)**: Each `AgyRefiner` instance now runs `agy acp` inside an exclusive private `<runtime_dir>/agy-refiner/iso/<pid>-<seq>-<rand>/` directory (`0700` / protected inheritable Windows NTFS DACL) guarded by a non-blocking sibling `<id>.lock` instance lock (serialized against orphan scans via short-lived `.iso_mgr.lock`, with POSIX `pass_fds` child lock inheritance; one-shot `probe_ping` allocates a short-lived sibling isolated directory), launching with `--disable-telemetry --gemini-dir <abs_iso_root> --app-data-dir avi-iso`, POSIX `umask=0o077`, real `HOME` / Windows profile env preservation, and `DBUS_SESSION_BUS_ADDRESS` in `_AGY_ENV_KEEP`. Startup scans sibling `iso/*` directories and safely reclaims unlocked crash orphans without following symlinks; if a worker stop fails to confirm process-tree exit, the instance detaches `<id>.lock` without unlocking the child flock and preserves the old directory for later orphan cleanup (allocating a fresh directory on the next spawn). Old `agy` binaries that reject the isolation flags fail closed (`source="config"`, zero retries, HUD `"upgrade"`) instead of falling back to `~/.gemini/antigravity-cli/`, and `-32000` auth errors fail closed (`source="auth"`, zero retries).
