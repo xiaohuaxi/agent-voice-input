@@ -58,6 +58,7 @@ from .config import (
     ConfigError,
     CredentialItem,
     ProviderCredentials,
+    is_allowed_agy_audio_model,
     is_dashscope_native_multimodal_model,
     is_dashscope_omni_chat_model,
     is_gemini_native_url,
@@ -117,6 +118,7 @@ from .prompts import (
     SINGLE_HOP_TASK_REMINDER,
     append_extra_instructions,
 )
+from .refiner_agy import AgyAudioError, AgyRefiner
 from .refiner_codex_cli import CodexCliAudioError, CodexCliRefiner, CodexRuntimeStatus
 from .refiner_core import format_personal_dictation_chunk
 
@@ -1722,13 +1724,94 @@ class ChatAudioAsrProvider(_BearerProviderMixin):
 
 
 # ---------------------------------------------------------------------------
-# 6. Local Codex CLI Native Audio Single-Hop Provider (codex-cli)
+# 6. Local CLI Native Audio Single-Hop Providers (codex-cli & agy)
 # ---------------------------------------------------------------------------
 
 # Safe chunk ceiling for uncompressed PCM WAV fallback when ffmpeg is absent
-# (prevents oversized base64 WAV turns from triggering codex internal contextCompaction).
+# (prevents oversized base64 WAV turns from triggering context compaction / payload issues).
 CODEX_CLI_ASR_MAX_CHUNK_SEC: float = 180.0
 CODEX_CLI_AUDIO_MP3_BITRATE_KBPS: int = 32
+AGY_ASR_MAX_CHUNK_SEC: float = 180.0
+AGY_AUDIO_MP3_BITRATE_KBPS: int = 32
+
+
+def _prepare_local_cli_single_hop_inputs(
+    cfg: Config,
+    context: AsrContext | Mapping[str, Any] | None,
+    *,
+    env: Mapping[str, str],
+) -> tuple[
+    AsrContext,
+    str,
+    list[str],
+    list[str],
+    str,
+    int,
+    int,
+    bool,
+    bool,
+    str,
+    str,
+]:
+    """Prepare shared context/personal-history inputs for local CLI single-hop audio providers."""
+    personal_table = _resolve_single_hop_snapshot(context, env=env)
+    ctx = _coerce_context(context, env=env, personal_table=personal_table)
+    manual_entries = order_stage2_entries(personal_table.entries) if personal_table is not None else []
+    eff_mode = (ctx.mode or "agent").strip().lower() or "agent"
+
+    personal_log_blocks: list[str] = []
+    if (
+        eff_mode == "general"
+        and cfg.refiner.general_history.enabled
+        and not ctx.origin_drifted
+        and not ctx.isolate_session
+    ):
+        for chunk in ctx.general_history:
+            raw_chunk = str(chunk or "").strip()
+            if not raw_chunk:
+                continue
+            if raw_chunk.lstrip().startswith("<personal_dictation_log"):
+                personal_log_blocks.append(raw_chunk)
+            elif formatted := format_personal_dictation_chunk(raw_chunk):
+                personal_log_blocks.append(formatted)
+
+    unprep_cap = (
+        min(16000, cfg.refiner.context_max_chars)
+        if cfg.refiner.context_max_chars > 0
+        else 0
+    )
+    (
+        blocks,
+        dynamic_tail,
+        ctx_chunks,
+        ctx_chars,
+        sent_vocab_hints,
+        sent_tail_vocab_txt,
+        sent_skills_txt,
+        is_prepared,
+    ) = _prepare_single_hop_context(
+        ctx, manual_entries, unprep_max_chars=unprep_cap, strip_general_non_vocab=True
+    )
+    input_has_prior = (
+        is_prepared
+        and eff_mode != "general"
+        and any(b.startswith("<prior_session_reference") for b in blocks)
+    )
+    if eff_mode == "general" and personal_log_blocks:
+        ctx_chunks, ctx_chars = len(personal_log_blocks), sum(len(b) for b in personal_log_blocks)
+    return (
+        ctx,
+        eff_mode,
+        blocks,
+        personal_log_blocks,
+        dynamic_tail,
+        ctx_chunks,
+        ctx_chars,
+        input_has_prior,
+        sent_vocab_hints,
+        sent_tail_vocab_txt,
+        sent_skills_txt,
+    )
 
 
 class CodexCliAudioProvider(BaseAsrProvider):
@@ -1804,39 +1887,19 @@ class CodexCliAudioProvider(BaseAsrProvider):
         eff_timeout = effective_single_hop_timeout_sec(self.cfg.asr.timeout_sec, wav_bytes)
         t0, overall_deadline = self._resolve_deadline(eff_timeout, deadline, stage="transcribe")
 
-        personal_table = _resolve_single_hop_snapshot(context, env=self.env)
-        ctx = _coerce_context(context, env=self.env, personal_table=personal_table)
-        manual_entries = order_stage2_entries(personal_table.entries) if personal_table is not None else []
-        eff_mode = (ctx.mode or "agent").strip().lower() or "agent"
-
-        personal_log_blocks: list[str] = []
-        if (
-            eff_mode == "general"
-            and self.cfg.refiner.general_history.enabled
-            and not ctx.origin_drifted
-            and not ctx.isolate_session
-        ):
-            for chunk in ctx.general_history:
-                raw_chunk = str(chunk or "").strip()
-                if not raw_chunk:
-                    continue
-                if raw_chunk.lstrip().startswith("<personal_dictation_log"):
-                    personal_log_blocks.append(raw_chunk)
-                elif formatted := format_personal_dictation_chunk(raw_chunk):
-                    personal_log_blocks.append(formatted)
-
-        unprep_cap = min(16000, self.cfg.refiner.context_max_chars) if self.cfg.refiner.context_max_chars > 0 else 0
-        blocks, dynamic_tail, ctx_chunks, ctx_chars, sent_vocab_hints, sent_tail_vocab_txt, sent_skills_txt, is_prepared = (
-            _prepare_single_hop_context(
-                ctx, manual_entries, unprep_max_chars=unprep_cap, strip_general_non_vocab=True
-            )
-        )
-        input_has_prior = (
-            is_prepared and eff_mode != "general"
-            and any(b.startswith("<prior_session_reference") for b in blocks)
-        )
-        if eff_mode == "general" and personal_log_blocks:
-            ctx_chunks, ctx_chars = len(personal_log_blocks), sum(len(b) for b in personal_log_blocks)
+        (
+            ctx,
+            eff_mode,
+            blocks,
+            personal_log_blocks,
+            dynamic_tail,
+            ctx_chunks,
+            ctx_chars,
+            input_has_prior,
+            sent_vocab_hints,
+            sent_tail_vocab_txt,
+            sent_skills_txt,
+        ) = _prepare_local_cli_single_hop_inputs(self.cfg, context, env=self.env)
 
         audio_bytes, audio_fmt = _prepare_single_hop_audio(
             wav_bytes,
@@ -1935,6 +1998,210 @@ class CodexCliAudioProvider(BaseAsrProvider):
         self._engine.close()
 
 
+class AgyAudioProvider(BaseAsrProvider):
+    """Explicit opt-in single-hop ASR provider delegating native audio turns to ``AgyRefiner``."""
+
+    provider_name = "agy"
+    single_hop = True
+    supports_general_history = True
+    supports_deadline = True
+    max_chunk_concurrency = 1
+
+    @property
+    def max_chunk_sec(self) -> float:
+        """Return 610s when ffmpeg is available for 32 kbps MP3 compression, else 180s WAV fallback."""
+        try:
+            exe = audio_proc.resolve_ffmpeg_bin(env=self.env)
+        except (AudioError, OSError):
+            return AGY_ASR_MAX_CHUNK_SEC
+        return SINGLE_HOP_MAX_CHUNK_SEC if exe else AGY_ASR_MAX_CHUNK_SEC
+
+    def __init__(
+        self,
+        cfg: Config,
+        creds: ProviderCredentials,
+        *,
+        env: Mapping[str, str] | None = None,
+        transport: HttpTransport | None = None,
+        runtime_dir: Path | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        rand_fn: Callable[[], float] = random.random,
+    ) -> None:
+        super().__init__(
+            cfg,
+            creds,
+            env=env,
+            transport=transport,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+            rand_fn=rand_fn,
+        )
+        if cfg.asr.base_url.strip():
+            raise ConfigError("asr.base_url is not allowed when asr.provider is 'agy'")
+        if cfg.asr.api_key_env.strip():
+            raise ConfigError("asr.api_key_env is not allowed when asr.provider is 'agy'")
+        if cfg.refiner.force_on_single_hop:
+            raise ConfigError(
+                "refiner.force_on_single_hop=true is incompatible with asr.provider='agy'"
+            )
+        if not is_allowed_agy_audio_model(cfg.asr.model):
+            raise ConfigError(
+                f"unsupported agy audio model {cfg.asr.model.strip()!r} "
+                "(only Gemini models are allowed; Claude and Orchestrator models are rejected)"
+            )
+        validate_effort_value(cfg.asr.effort, "asr.effort", allow_empty=True)
+        self._engine = AgyRefiner(
+            cfg,
+            creds,
+            env=self.env,
+            runtime_dir=runtime_dir,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+            rand_fn=rand_fn,
+            audio_mode=True,
+        )
+
+    def transcribe(
+        self,
+        wav_bytes: bytes,
+        context: AsrContext | Mapping[str, Any] | None = None,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
+        allow_fast: bool | None = None,
+    ) -> AsrResult:
+        _ = allow_fast
+        eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
+        requested_model = self.cfg.asr.effective_model("agy")
+        validate_effort_value(self.cfg.asr.effort, "asr.effort", allow_empty=True)
+
+        def _empty(latency_ms: int = 0, ctx_chars: int = 0, ctx_chunks: int = 0) -> AsrResult:
+            return AsrResult(
+                text="",
+                provider=self.provider_name,
+                model=requested_model,
+                latency_ms=latency_ms,
+                is_single_hop_refined=True,
+                context_chars=ctx_chars,
+                context_chunks=ctx_chunks,
+                used_fast=False,
+            )
+
+        if not wav_bytes or (eff_cancelled is not None and eff_cancelled()):
+            return _empty()
+        eff_timeout = effective_single_hop_timeout_sec(self.cfg.asr.timeout_sec, wav_bytes)
+        t0, overall_deadline = self._resolve_deadline(eff_timeout, deadline, stage="transcribe")
+
+        (
+            ctx,
+            eff_mode,
+            blocks,
+            personal_log_blocks,
+            dynamic_tail,
+            ctx_chunks,
+            ctx_chars,
+            input_has_prior,
+            sent_vocab_hints,
+            sent_tail_vocab_txt,
+            sent_skills_txt,
+        ) = _prepare_local_cli_single_hop_inputs(self.cfg, context, env=self.env)
+
+        audio_bytes, audio_fmt = _prepare_single_hop_audio(
+            wav_bytes,
+            timeout_sec=min(15.0, max(0.05, overall_deadline - self.clock_fn())),
+            bitrate_kbps=AGY_AUDIO_MP3_BITRATE_KBPS,
+            env=self.env,
+            is_cancelled=eff_cancelled,
+            cancel_token=cancel_token,
+        )
+        if eff_cancelled is not None and eff_cancelled():
+            return _empty(max(0, int(round((self.clock_fn() - t0) * 1000))), ctx_chars, ctx_chunks)
+
+        wav_dur = _try_read_wav_duration_sec(wav_bytes)
+        if wav_dur is None:
+            wav_dur = max(0.0, (len(wav_bytes) - 44) / 32000.0)
+        if audio_fmt == "wav" and wav_dur > AGY_ASR_MAX_CHUNK_SEC:
+            raise AsrRechunkRequiredError(
+                AGY_ASR_MAX_CHUNK_SEC,
+                f"agy uncompressed WAV fallback ({wav_dur:.1f}s) exceeds "
+                f"{AGY_ASR_MAX_CHUNK_SEC:.0f}s limit; re-chunking required",
+            )
+
+        mime_type = "audio/mpeg" if audio_fmt == "mp3" else f"audio/{audio_fmt}"
+        audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+        try:
+            return self._engine.transcribe_audio(
+                audio_b64,
+                mime_type=mime_type,
+                audio_duration_sec=wav_dur,
+                context_blocks=blocks,
+                personal_log_blocks=personal_log_blocks,
+                dynamic_tail=dynamic_tail,
+                mode=eff_mode,
+                session_key=ctx.session_key,
+                general_app_bucket=ctx.general_app_bucket,
+                general_history_eviction_epoch=ctx.general_history_eviction_epoch,
+                origin_drifted=ctx.origin_drifted,
+                isolate_session=ctx.isolate_session,
+                allow_fast=False,
+                timeout_sec=eff_timeout,
+                deadline=overall_deadline,
+                context_chars=ctx_chars,
+                context_chunks=ctx_chunks,
+                input_has_prior=input_has_prior,
+                has_vocabulary_hints=sent_vocab_hints,
+                normalize_fn=lambda raw: _normalize_single_hop_text(
+                    raw,
+                    strip_vocab_echo=sent_vocab_hints,
+                    sent_tail_vocab=sent_tail_vocab_txt,
+                    sent_skills_line=sent_skills_txt,
+                ),
+                is_cancelled=is_cancelled,
+                cancel_token=cancel_token,
+                t0=t0,
+            )
+        except AgyAudioError as exc:
+            raise self._fail(
+                str(exc),
+                retry_kind=exc.retry_kind,
+                retries_used=exc.retries_used,
+                retry_reason=exc.retry_reason,
+                retry_reasons=exc.retry_reasons,
+                request_sent=exc.request_sent,
+            ) from None
+
+    def drop_audio_thread(
+        self, context: AsrContext | Mapping[str, Any] | None = None
+    ) -> bool:
+        """Evict and immediately close/hot-clean the ``:audio`` session slot for ``context``."""
+        ctx = _coerce_context(context, env=self.env)
+        return self._engine.drop_audio_thread(
+            mode=ctx.mode,
+            session_key=ctx.session_key,
+            general_app_bucket=ctx.general_app_bucket,
+            origin_drifted=ctx.origin_drifted,
+            isolate_session=ctx.isolate_session,
+        )
+
+    def prepare_session(self, session_key: str = "") -> None:
+        self._engine.prepare_session(session_key)
+
+    def probe_ping(
+        self, *, timeout_sec: float = 30.0, cancel_token: CancelToken | None = None
+    ) -> tuple[str, int, str]:
+        return self._engine.probe_ping(
+            timeout_sec=timeout_sec, cancel_token=cancel_token, allow_inference=False
+        )
+
+    def evict_connections(self) -> int:
+        return self._engine.evict_connections()
+
+    def close(self) -> None:
+        self._engine.close()
+
+
 # ---------------------------------------------------------------------------
 # Factory & top-level convenience entry point
 # ---------------------------------------------------------------------------
@@ -1988,6 +2255,8 @@ def create_asr_provider(
         "sleep_fn": sleep_fn,
         "rand_fn": rand_fn,
     }
+    if provider_name == "agy":
+        return AgyAudioProvider(cfg, eff_creds, runtime_dir=runtime_dir, **kwargs)
     if provider_name == "codex-cli":
         return CodexCliAudioProvider(cfg, eff_creds, runtime_dir=runtime_dir, **kwargs)
     if provider_name == "dashscope":

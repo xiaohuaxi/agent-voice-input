@@ -31,7 +31,7 @@
 
 > **OpenRouter 选型**：建议在 OpenRouter 使用**两段式**（`microsoft/mai-transcribe-2.5` + `google/gemini-3.8-flash`）；推荐配方刻意不列 OpenRouter 单跳，以避免 `< 50K` 会话不写显式缓存时单跳音频重复计费偏贵。
 >
-> **两段式 vs 单跳多模态**：**两段式**组合最灵活（含仅一把 `OPENROUTER_API_KEY` 或 `DEEPSEEK_API_KEY` 的完整两段式）、可复用 ChatGPT（官方 OpenAI OAuth）或 AGY 订阅获取第一梯队精修质量，长句与复杂术语纠偏最稳；**单跳多模态**（原生 `gemini`、百炼 `qwen3.8-omni-flash` 或官方 OpenAI `gpt-audio-1.5` / `gpt-audio-mini`）只需一把 Key 和一次请求，但会把音频与会话上下文一并直发该多模态渠道。
+> **两段式 vs 单跳多模态**：**两段式**组合最灵活（含仅一把 `OPENROUTER_API_KEY` 或 `DEEPSEEK_API_KEY` 的完整两段式）、可复用 ChatGPT（官方 OpenAI OAuth）或 AGY 订阅获取第一梯队精修质量，长句与复杂术语纠偏最稳；**单跳多模态**（原生 `gemini`、百炼 `qwen3.8-omni-flash`、官方 OpenAI `gpt-audio-1.5` / `gpt-audio-mini`，或零 API Key 本机 CLI 单跳 `codex-cli` / 显式启用的 `agy`）只需一次请求并把音频与会话上下文一并直发该多模态渠道。其中显式 `[asr] provider = "agy"`（`🧪`）适合作为零 API Key 极速开箱或保底方案（长音频单块数秒完成、免配外部 ASR Key），但长段精度落后于两段式 ASR+精修且纯静音可能出现幻觉，重度长段口述主力仍推荐两段式。
 >
 > **本地 / 私有部署模型**：底层已提供通用的 `openai-compatible` 自定义 `base_url` 接口（`🧪`）；经过完整实测的本地/企业私有部署（自部署小型 ASR + 精修）一等公民支持规划在 **`v1.1+`**。
 
@@ -45,7 +45,7 @@
 | :--- | :--- | :---: | :--- | :--- | :--- |
 | **`chatgpt`** *（别名 `codex`）* | `refiner` | `✅` | — | `gpt-6.1-terra` *（默认 `effort = "low"`；锁定官方 `https://api.openai.com/v1/responses`，禁配 `base_url`、`api_key_env` 与 `chat-completions`）* | 官方 Sign in with ChatGPT OAuth（`agent-voice-input auth login`，`0600` 存于 `<app_home>/auth/chatgpt.json`；绝不读取 `~/.codex/auth.json`；默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传） |
 | **`codex-cli`** | `asr`, `refiner` | `✅` | `gpt-6.3-astra` *（经本机 `codex app-server` 原生音频单跳；有 `ffmpeg` 时 `32 kbps` MP3 单片上限 `610s`，无 `ffmpeg` 或 MP3 编码失败回退 WAV 时强制 `180s` 串行切分、全程单路串行、默认 `effort = "low"`；仅在零 ASR Key/OAuth/其他精修渠道时由 `auto` 保守启用；复用缓存估算日均 1 小时约占 ProLite 周额 ~13% / Plus ~60%+）* | `gpt-6.1-terra` *（目录缺失时仅默认回退 `gpt-6-luna`；默认 `effort = "low"`；禁配 `base_url`、`api_key_env` 与非 `"auto"` `api`）* | 本机官方 `codex` CLI（`>= 0.177.3`，经 `codex app-server`，仅限 ChatGPT 订阅；绝不读取 `~/.codex/auth.json`；动态屏蔽 MCP 与工具；默认不发 Fast，仅用户手动配置 `[refiner] fast = true` 时按单轮透传且绝不修改 `~/.codex/config.toml`） |
-| **`agy`** | `refiner` | `✅` | — | `gemini-4-hydrogen` *（亦可选 `gemini-helium`；默认 `effort = "low"`；需显式启用，不参与 `auto`）* | 复用本机已登录的 `agy` CLI（`>= 1.6.7`，每实例独立隔离存储零工具 `agy acp` stdio JSON-RPC，不继承全局 `~/.gemini/config/{settings,hooks,mcp_config}.json`；历史残留可手动执行 `agy conversations clean --agent avi-refiner --dry-run` 预览后按需清理） |
+| **`agy`** | `asr`, `refiner` | `✅`（`refiner`）<br>`🧪`（`asr`） | `gemini-helium` `🧪` *（显式启用的本机 `agy acp >= 1.6.7` 原生音频单跳，不参与 `auto`；默认 `effort = "low"`；有 `ffmpeg` 时 `32 kbps` MP3 上限 `610s`，否则 `180s` 串行 WAV 回退；隐式回退仅限 `gemini-4-hydrogen`，硬拒 Claude/Orchestrator；零 API Key 极速开箱/保底方案，但长段精度落后两段式且纯静音可能出现幻觉）* | `gemini-4-hydrogen` *（亦可选 `gemini-helium`；默认 `effort = "low"`；需显式启用，不参与 `auto`）* | 复用本机已登录的 `agy` CLI（`>= 1.6.7`，每实例独立隔离存储零工具 `agy acp` stdio JSON-RPC，不继承全局 `~/.gemini/config/{settings,hooks,mcp_config}.json`；音频单跳每轮结束后立即无跟随删除隔离目录 `brain/<sid>/.user_uploaded/` 内的临时音频文件；历史残留可手动执行 `agy conversations clean --agent avi-refiner --dry-run` 预览后按需清理） |
 | **`deepseek`** | `asr`, `refiner` | `✅` | `deepseek-asr` *（官方 `POST /v1/tools/asr`；仅支持 `asr.api = "auto"`；21 语种自动识别，无热词/语言参数）* | `deepseek-flash` | `DEEPSEEK_API_KEY` *（兼容 `API_KEY_DEEPSEEK`；一把 Key 零配置跑通两段式）* |
 | **`dashscope`** | `asr`, `refiner` | `✅` | `qwen3-asr-flash` *（或单跳 `qwen3.8-omni-flash`）* | `qwen3.8-flash` | `DASHSCOPE_API_KEY` *（兼容 `ALI_API_KEY`）* |
 | **`doubao`** | `asr` | `✅` | `bigmodel` | — | `DOUBAO_SPEECH_API_KEY` *（单头 `X-Api-Key` 免 `APP_ID`；兼容旧 `DOUBAO_ASR_API_KEY` 或双头 `DOUBAO_ASR_APP_ID` + `DOUBAO_ASR_API_KEY`；`asr.doubao_resource_id = "auto"` 优先同步 `volc.bigasr.auc_turbo`，未开通时自动回退并缓存 `volc.seedasr.auc` / `volc.bigasr.auc`）* |
@@ -67,7 +67,7 @@
   3. 当官方 ChatGPT OAuth 未配置或已干净登出（`logged_out`）且 `refiner.api == "auto"` 时，轻量探测一次 `codex login status`：若确认为 ChatGPT 订阅登录，则自动选用 `codex-cli`（经本机官方 `codex app-server`）；若未安装、明确未登录或以 API Key 登录，则顺延下一步。
   4. 顺延选用已配置的付费 API Key 渠道（`openrouter -> deepseek -> dashscope -> gemini -> volcengine -> openai -> groq -> siliconflow`），均无可用凭据时干净降级为 `"off"`。
   5. **fail-closed 账单保护**：未显式配置 `base_url` / `api_key_env` 时，ChatGPT OAuth 任何已登录、待重登（`reauth_required`）、缺少 scope、权限异常或文件损坏态均锁死 `chatgpt`，绝不静默切换去扣付费 API Key。同样地，`codex login status` 轻量探测超时或返回异常输出时也会 fail-closed 锁定 `codex-cli`（绝不回落付费 API）；真实口述时仍会通过独立的 `codex app-server` 握手（`account/read` / `config/read`，同样拒绝 API Key 与自定义 `openai_base_url`）尝试自动恢复并刷新运行态为就绪，仅在独立握手仍失败时才回退粘贴识别原稿。
-  - **为什么 `agy` 不参与 `auto`**：`agy` 默认将凭据保存在操作系统原生密钥环（macOS Keychain / Linux Secret Service / Windows Credential Manager），且同时支持订阅、GCP 按量付费、`useG1Credits` 与 `GEMINI_API_KEY`；在不拉起本地常驻 `agy acp` 子进程的前提下无法离线准确确认其是否已登录且不触发额外计费，因此仅通过 `refiner.provider = "agy"` 显式启用。
+  - **为什么 `agy` 不参与 `auto`**：`agy` 默认将凭据保存在操作系统原生密钥环（macOS Keychain / Linux Secret Service / Windows Credential Manager），且同时支持订阅、GCP 按量付费、`useG1Credits` 与 `GEMINI_API_KEY`；在不拉起本地常驻 `agy acp` 子进程的前提下无法离线准确确认其是否已登录且不触发额外计费，因此仅通过 `refiner.provider = "agy"` 或 `asr.provider = "agy"` 显式启用。
 
 ---
 
@@ -116,4 +116,12 @@ provider = "openrouter"          # 默认 google/gemini-3.8-flash；亦可改为
 [asr]
 provider = "dashscope"           # 亦可设为 "gemini"（免填 model），或 "openai" + model = "gpt-audio-1.5" / "gpt-audio-mini"
 model = "qwen3.8-omni-flash"
+```
+
+```toml
+# 配方 4：零 API Key 极速开箱/保底单跳（显式启用本机 Antigravity CLI，需 agy >= 1.6.7）
+# 适合免外部 ASR Key 快速试跑或保底；长段精度落后两段式且纯静音可能出现幻觉，
+# 重度长段口述主力仍建议配 1 把专用一阶段 ASR Key（配方 1）搭配 `[refiner] provider = "agy"`。
+[asr]
+provider = "agy"                 # 内置默认 "gemini-helium"（effort = "low"），自动跳过二阶段
 ```

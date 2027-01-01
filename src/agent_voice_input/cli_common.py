@@ -219,7 +219,14 @@ def _format_agy_opt_in_tip(
     if not find_agy_bin(env):
         return None
     cfg_path = _display_config_file_path(cfg, env)
+    asr_info = pipe.get("asr") if isinstance(pipe.get("asr"), Mapping) else {}
     if resolved == "off":
+        if asr_info.get("ready") is False and not cfg.refiner.force_on_single_hop:
+            return (
+                "local 'agy' CLI detected (not auto-selected because keychain login/billing cannot be "
+                f'verified offline); set provider = "agy" under [refiner] in {cfg_path} for Stage 2 refinement, '
+                'or under [asr] for fast zero-API-key single-hop audio (two-stage ASR+refiner remains recommended for heavy dictation)'
+            )
         return (
             "local 'agy' CLI detected (not auto-selected because keychain login/billing cannot be "
             f'verified offline); set provider = "agy" under [refiner] in {cfg_path} to enable Stage 2 refinement'
@@ -719,10 +726,25 @@ def _format_pipeline_rows(
                         asr, cfg=cfg, creds=creds, env=env, stage="asr"
                     )
                 )
+            elif a_prov == "agy":
+                unsafe_err = str(asr.get("unsafe_cli_error") or "").strip()
+                unsafe_var = str(asr.get("unsafe_cli_var") or "").strip()
+                if unsafe_err:
+                    from .config import redact_secrets
+
+                    extra_secrets = creds.all_secret_values() if creds is not None else ()
+                    unsafe_err = redact_secrets(
+                        unsafe_err, env, cfg=cfg, extra_secrets=extra_secrets
+                    )
+                    a_notes.append(f"unsafe {unsafe_var or 'AGY_BIN'}: {unsafe_err}")
+                else:
+                    a_notes.append("agy CLI not found")
             else:
                 a_notes.append("missing API key")
         elif a_prov == "codex-cli":
             a_notes.append("local codex CLI login")
+        elif a_prov == "agy":
+            a_notes.append("local agy CLI login")
         elif cfg is not None and creds is not None:
             if cfg.asr.api_key_env.strip():
                 a_notes.append(

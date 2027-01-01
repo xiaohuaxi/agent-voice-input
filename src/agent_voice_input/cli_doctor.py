@@ -1267,6 +1267,44 @@ def _doctor_check_asr(st: _DoctorState) -> None:
         and not st.asr_ready
         and str(asr_info.get("reason") or "").startswith("auto default fallback")
     )
+    if st.eff_asr == "agy":
+        eff_asr_effort = _format_effort_display(
+            str(asr_info.get("effort") or cfg.asr.effective_effort("agy")),
+            cfg.asr.has_explicit_effort("agy"),
+        )
+        agy_bin = str(asr_info.get("agy_bin") or "").strip()
+        asr_unsafe_var = str(asr_info.get("unsafe_cli_var") or "").strip()
+        asr_unsafe_err = st.clean(str(asr_info.get("unsafe_cli_error") or "").strip())
+        if asr_unsafe_err:
+            st.asr_unsafe_cli_error = asr_unsafe_err
+        if st.asr_ready and agy_bin and not asr_unsafe_err:
+            st.emit(
+                f"[asr]       selected=agy (model={st.eff_asr_model}, api={st.eff_asr_api}, "
+                f"effort={eff_asr_effort}, bin={agy_bin}) -> OK "
+                "(requires agy >= 1.6.7 — run 'doctor --ping' to verify audio capability, isolation flags, and auth)"
+            )
+        else:
+            asr_info["ready"] = False
+            st.asr_ready = False
+            st.mark_failed("asr")
+            detail = (
+                f"{asr_unsafe_var or 'AGY_BIN'}: {asr_unsafe_err}"
+                if asr_unsafe_err
+                else "agy CLI not found in PATH"
+            )
+            st.emit(
+                f"[asr]       selected=agy (model={st.eff_asr_model}, api={st.eff_asr_api}, "
+                f"effort={eff_asr_effort}) -> FAIL ({detail})"
+            )
+            if asr_unsafe_err:
+                st.emit_fix(
+                    "set AGY_BIN to a safe absolute executable path (.exe/.com or npm .cmd), "
+                    "unset AGY_BIN, or switch asr.provider"
+                )
+            else:
+                st.emit_fix("install Antigravity CLI ('agy'), set AGY_BIN, or switch asr.provider")
+        st.emit(f"[keys]      {', '.join(configured_keys) if configured_keys else 'none configured'}")
+        return
     if st.eff_asr == "codex-cli":
         eff_asr_effort = _format_effort_display(
             str(asr_info.get("effort") or cfg.asr.effective_effort("codex-cli")),
@@ -1568,7 +1606,7 @@ def _doctor_check_daemon_and_session(st: _DoctorState) -> None:
             and st.asr_ready
             and isinstance(run_asr, Mapping)
             and run_asr.get("ready") is False
-            and run_asr_prov != "codex-cli"
+            and run_asr_prov not in ("codex-cli", "agy")
         ):
             st.daemon_config_drift = True
             st.daemon_config_drift_reason = "running daemon has no Stage 1 ASR key loaded"
@@ -1752,9 +1790,9 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
     ref_unsafe_err = str(ref_info.get("unsafe_cli_error") or "").strip() or st.refiner_unsafe_cli_error
     st.refiner_unsafe_cli_error = st.clean(ref_unsafe_err)
     if ref_info["bypassed"] and not ref_unsafe_err:
-        if st.eff_asr == "codex-cli":
+        if st.eff_asr in ("codex-cli", "agy"):
             st.emit(
-                f"[refiner]   bypassed (single-hop codex-cli audio passthrough{extra_tag})"
+                f"[refiner]   bypassed (single-hop {st.eff_asr} audio passthrough{extra_tag})"
             )
         else:
             target_lbl = st.resolved_ref_prov if raw_ref_prov != "auto" else "Stage 2"
@@ -2144,6 +2182,30 @@ def _ping_failure_fix_hint(
         if kind == "auth" or "not logged in" in low_detail or "api key" in low_detail or "apikey" in low_detail:
             return "run 'codex login' (with a ChatGPT subscription) or 'agent-voice-input auth login'"
     if provider == "agy":
+        if eff_stage == "asr":
+            if kind == "upgrade" or "agy >= 1.6.7" in low_detail or "promptcapabilities.audio" in low_detail:
+                return (
+                    "upgrade Antigravity CLI to agy >= 1.6.7 "
+                    "(native ACP audio and isolated per-instance storage require agy >= 1.6.7), "
+                    "or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
+                )
+            if kind == "model":
+                return (
+                    "update [asr].model in config.toml to a supported Gemini model "
+                    "(or unset [asr].model to use default 'gemini-helium'), "
+                    "or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
+                )
+            if kind == "missing_cli":
+                return (
+                    "install Antigravity CLI ('agy'), set AGY_BIN, "
+                    "or switch [asr].provider (e.g. openrouter / dashscope)"
+                )
+            if kind == "auth" or "agy login" in low_detail:
+                return (
+                    "run 'agy login' to authenticate Antigravity CLI, "
+                    "or configure a dedicated [asr] provider (e.g. openrouter / dashscope)"
+                )
+            return None
         if kind == "upgrade" or "agy >= 1.6.7" in low_detail:
             return (
                 "upgrade Antigravity CLI to agy >= 1.6.7 "

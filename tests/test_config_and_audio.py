@@ -1284,7 +1284,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
     def test_v020_legacy_provider_rejection_and_stage_validation_matrix(self) -> None:
         self.assertEqual(
             VALID_ASR_PROVIDERS,
-            frozenset({"auto", "codex-cli", "dashscope", "doubao", "openrouter", "gemini", "openai", "deepseek", "groq", "siliconflow", "openai-compatible"}),
+            frozenset({"auto", "codex-cli", "agy", "dashscope", "doubao", "openrouter", "gemini", "openai", "deepseek", "groq", "siliconflow", "openai-compatible"}),
         )
         self.assertEqual(
             VALID_REFINER_PROVIDERS,
@@ -1328,6 +1328,7 @@ class ConfigAndCredentialsTests(unittest.TestCase):
         self.assertEqual(dcfg.refiner.effective_effort("openrouter"), "low")
 
         # Built-in default models, efforts & base_urls strictly match v0.9-1 / v0.10-1 table
+        self.assertEqual(DEFAULT_ASR_MODELS["agy"], "gemini-helium")
         self.assertEqual(DEFAULT_ASR_MODELS["dashscope"], "qwen3-asr-flash")
         self.assertEqual(DEFAULT_ASR_MODELS["doubao"], "bigmodel")
         self.assertEqual(DEFAULT_ASR_MODELS["openrouter"], "microsoft/mai-transcribe-2.5")

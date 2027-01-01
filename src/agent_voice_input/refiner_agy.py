@@ -37,18 +37,30 @@ from .config import (
     ensure_secure_dir,
     get_runtime_dir,
     inspect_agy_bin,
+    is_allowed_agy_audio_model,
     redact_secrets,
     resolve_credentials,
     validate_effort_value,
 )
-from .http_retry import is_policy_block_http_error, make_rate_pacer_key
+from .http_retry import compute_retry_delay, is_policy_block_http_error, make_rate_pacer_key
 from .inline_hotwords import RecentUtterance
-from .llm_common import AsrResult, _EMPTY_USAGE, _TokenUsageTuple, _opt_int
+from .llm_common import (
+    AsrResult,
+    MAX_ASR_RETRY_REASONS,
+    _EMPTY_USAGE,
+    _TokenUsageTuple,
+    _opt_int,
+    cap_asr_retry_reasons,
+    strip_lenticular_artifacts,
+)
 from .prompts import (
     AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER,
     AGY_AGENT_HIGH_FIDELITY_TASK_REMINDER_INLINE,
     REFINER_TASK_REMINDER,
     REFINER_TASK_REMINDER_INLINE,
+    SINGLE_HOP_MULTI_TURN_TASK_REMINDER,
+    SINGLE_HOP_TASK_REMINDER,
+    build_single_hop_audio_system_prompt,
 )
 from .refiner_core import (
     BaseRefiner,
@@ -60,9 +72,13 @@ from .refiner_core import (
     _SESSION_REF_PREFIX,
     _cancel_fallback_kind,
     _fallback_result,
+    _is_protocol_block_echo,
     _is_vocab_hints_block,
     _ms,
     _run_refiner_retry_loop,
+    _safe_refiner_log_code,
+    _safe_refiner_log_kind,
+    _safe_refiner_log_model,
     _unpack,
     acquire_lock_until,
     build_final_refiner_block,
@@ -70,6 +86,7 @@ from .refiner_core import (
     effective_refiner_timeout_sec,
     extract_appendable_ref_body,
     prepare_refiner_turn,
+    sleep_cooperative,
     stop_process_group,
 )
 from .session_ctx import SessionTracker
@@ -205,8 +222,41 @@ _AGY_HOT_CLEAN_PREFIX_DIRS: tuple[str, ...] = (
 )
 _AGY_HOT_CLEANUP_MAX_SEC: float = 2.5
 _AGY_HOT_CLEANUP_MIN_BUDGET_SEC: float = 0.15
+_AGY_AUDIO_UPLOADED_DIR_NAME: str = ".user_uploaded"
+_AGY_AUDIO_PREFERRED_MODELS: tuple[str, ...] = ("gemini-helium", "gemini-4-hydrogen")
+_AGY_AUDIO_SESSION_IDLE_TTL_SEC: float = 600.0
+_AGY_AUDIO_MAX_CUMULATIVE_SEC: float = 600.0
+_AGY_AUDIO_MAX_TURNS: int = 8
+_AGY_GENERAL_AUDIO_GLOBAL_KEY: str = "__avi_general_audio__:global"
+_AGY_GENERAL_AUDIO_APP_PREFIX: str = "__avi_general_audio__:app:"
 _AGY_INSTANCE_SEQ_LOCK = threading.Lock()
 _AGY_INSTANCE_SEQ = 0
+
+
+class AgyAudioError(RuntimeError):
+    """Secret-redacted local ``agy`` audio error carrying retry metadata for ``AgyAudioProvider``."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        env: Mapping[str, str] | None = None,
+        cfg: Config | None = None,
+        extra_secrets: Sequence[str] = (),
+        retry_kind: str = "never",
+        retries_used: int = 0,
+        retry_reason: str = "retry_never",
+        retry_reasons: Sequence[str] = (),
+        request_sent: bool = False,
+    ) -> None:
+        super().__init__(redact_secrets(message, env, cfg=cfg, extra_secrets=extra_secrets))
+        self.__cause__ = None
+        self.__suppress_context__ = True
+        self.retry_kind = retry_kind
+        self.retries_used = max(0, int(retries_used))
+        self.retry_reason = retry_reason
+        self.retry_reasons = cap_asr_retry_reasons(retry_reasons)
+        self.request_sent = bool(request_sent)
 
 
 def _next_agy_instance_seq() -> int:
@@ -241,12 +291,81 @@ def _agy_supports_session_close(init_res: Mapping[str, Any]) -> bool:
     return False
 
 
+def _agy_supports_prompt_audio(init_res: Mapping[str, Any]) -> bool:
+    caps = init_res.get("agentCapabilities")
+    if isinstance(caps, Mapping):
+        prompt_caps = caps.get("promptCapabilities")
+        if not isinstance(prompt_caps, Mapping):
+            prompt_caps = caps.get("prompt_capabilities")
+        if isinstance(prompt_caps, Mapping):
+            return prompt_caps.get("audio") is True
+    return False
+
+
 def _is_real_nonlink_dir(path: Path) -> bool:
     try:
         st = os.lstat(path)
     except OSError:
         return False
     return not _os_compat.is_reparse_link(st) and stat.S_ISDIR(st.st_mode)
+
+
+def _clean_uploaded_audio_files(iso_root: Path | None, sid: str) -> bool:
+    """Strictly verify non-symlink parent chain and delete all regular files in ``brain/<sid>/.user_uploaded/``.
+
+    Preserves ``.user_uploaded/`` itself so subsequent warm turns in the same session keep working.
+    Returns ``True`` when clean (including when ``brain`` / ``<sid>`` / ``.user_uploaded`` was not
+    created), or ``False`` on any parent-chain violation, symlink/reparse point, non-regular entry,
+    or non-``FileNotFoundError`` unlink error (caller must immediately retire session & worker).
+    """
+    if iso_root is None or not _agy_is_safe_session_id(sid):
+        return False
+    if not _is_real_nonlink_dir(iso_root):
+        return False
+    iso_app_dir = iso_root / _AGY_ISO_APP_DIR_NAME
+    if not _is_real_nonlink_dir(iso_app_dir):
+        return False
+
+    brain_dir = iso_app_dir / "brain"
+    sid_dir = brain_dir / sid
+    uploaded_dir = sid_dir / _AGY_AUDIO_UPLOADED_DIR_NAME
+    for cur in (brain_dir, sid_dir, uploaded_dir):
+        try:
+            os.lstat(cur)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if not _is_real_nonlink_dir(cur):
+            return False
+
+    try:
+        with os.scandir(uploaded_dir) as it:
+            entries = list(it)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+    all_ok = True
+    for entry in entries:
+        try:
+            est = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            all_ok = False
+            continue
+        if _os_compat.is_reparse_link(est) or not stat.S_ISREG(est.st_mode):
+            all_ok = False
+            continue
+        try:
+            _os_compat.safe_unlink_nofollow(Path(entry.path))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            all_ok = False
+    return all_ok
 
 
 def _remove_isolated_oauth_token(iso_app_dir: Path, *, context: str) -> None:
@@ -857,6 +976,89 @@ def _agy_fit_full_prompt(
     return prompt_text, kept_vocab, kept_prior, trimmed
 
 
+def _agy_fit_audio_text_blocks(
+    context_blocks: Sequence[str],
+    seed_personal_blocks: Sequence[str],
+    dynamic_tail: str,
+    reminder: str,
+    max_bytes: int | None = None,
+) -> tuple[str, bool, bool, bool, bool]:
+    """Fit cold-turn audio text blocks (leading context/tail + trailing reminder) within ``max_bytes``.
+
+    Never counts base64 audio bytes. Returns ``(leading_text, kept_vocab, kept_prior, trimmed, static_trimmed)``.
+    """
+    limit = _AGY_MAX_PROMPT_BYTES if max_bytes is None else int(max_bytes)
+    rem_bytes = len(reminder.encode("utf-8"))
+    if rem_bytes > limit:
+        raise _AgyRpcError(
+            f"agy payload_too_large: required audio reminder exceeds {limit} UTF-8 bytes",
+            source="payload_too_large",
+        )
+    prefix_bytes = len(_AGY_PROMPT_PREFIX.encode("utf-8"))
+    leading_budget = limit - rem_bytes - prefix_bytes
+    if leading_budget <= 0:
+        has_any = bool(context_blocks or seed_personal_blocks or (dynamic_tail or "").strip())
+        return "", False, False, has_any, bool(context_blocks or seed_personal_blocks)
+
+    tail_clean = (dynamic_tail or "").strip()
+    vocab_blk: str | None = None
+    hist_blocks: list[str] = list(context_blocks)
+    if hist_blocks and _is_vocab_hints_block(hist_blocks[0]):
+        vocab_blk = hist_blocks[0]
+        hist_blocks = hist_blocks[1:]
+    if seed_personal_blocks:
+        hist_blocks.extend(seed_personal_blocks)
+
+    remaining = leading_budget
+    trimmed = False
+    static_trimmed = False
+    kept_tail = ""
+    if tail_clean:
+        tail_cost = len(tail_clean.encode("utf-8"))
+        if tail_cost <= remaining:
+            kept_tail = tail_clean
+            remaining -= tail_cost
+        else:
+            trimmed = True
+
+    kept_vocab = False
+    kept_prefix: list[str] = []
+    if vocab_blk is not None:
+        sep_cost = 2 if kept_tail else 0
+        vocab_cost = len(vocab_blk.encode("utf-8")) + sep_cost
+        if vocab_cost <= remaining:
+            kept_prefix.append(vocab_blk)
+            remaining -= vocab_cost
+            kept_vocab = True
+        else:
+            trimmed = True
+            static_trimmed = True
+
+    kept_hist_rev: list[str] = []
+    for idx in range(len(hist_blocks) - 1, -1, -1):
+        blk = hist_blocks[idx]
+        has_other = bool(kept_prefix or kept_hist_rev or kept_tail)
+        sep_cost = 2 if has_other else 0
+        cost = len(blk.encode("utf-8")) + sep_cost
+        if cost <= remaining:
+            kept_hist_rev.append(blk)
+            remaining -= cost
+        else:
+            trimmed = True
+            static_trimmed = True
+            cut_blk = _agy_head_cut_reference_block(blk, remaining - sep_cost)
+            if cut_blk:
+                kept_hist_rev.append(cut_blk)
+                remaining -= len(cut_blk.encode("utf-8")) + sep_cost
+            break
+    kept_hist_rev.reverse()
+
+    parts = [*kept_prefix, *kept_hist_rev, *([kept_tail] if kept_tail else [])]
+    leading_text = f"{_AGY_PROMPT_PREFIX}" + "\n\n".join(parts) if parts else ""
+    kept_prior = any(b.startswith("<prior_session_reference") for b in kept_hist_rev)
+    return leading_text, kept_vocab, kept_prior, trimmed, static_trimmed
+
+
 def _agy_should_probe_session_list(init_res: Mapping[str, Any]) -> bool:
     caps = init_res.get("agentCapabilities")
     if isinstance(caps, Mapping):
@@ -897,6 +1099,9 @@ class _AgyThreadState:
     has_prior: bool = False
     eviction_epoch: int = 0
     system_prompt_appended: bool = False
+    audio_sec_total: float = 0.0
+    last_used_mono: float = 0.0
+    has_personal_history: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -1080,6 +1285,52 @@ def _agy_match_model(
     )
 
 
+def _agy_match_audio_model(
+    requested_model: str,
+    available_models: Sequence[str],
+    *,
+    model_explicit: bool = False,
+) -> tuple[str | None, str | None]:
+    """Select an audio-eligible Gemini model from ACP ``configOptions``.
+
+    Implicit/default selection is strictly limited to verified ``('gemini-helium', 'gemini-4-hydrogen')``.
+    Explicit requests must be non-excluded ``gemini-*`` models present in ``available_models``
+    (Claude / Orchestrator / non-Gemini models are hard-rejected with ``source='config'``).
+    """
+    req_raw = (requested_model or "").strip()
+    if model_explicit and req_raw and not is_allowed_agy_audio_model(req_raw):
+        raise _AgyRpcError(
+            f"unsupported agy audio model {req_raw!r} "
+            "(only Gemini models are allowed; Claude and Orchestrator models are rejected)",
+            source="config",
+        )
+    if not available_models:
+        raise _AgyRpcError("agy ACP returned an empty model list", source="config")
+    if model_explicit and req_raw:
+        req = req_raw.lower()
+        exact = [m for m in available_models if m.lower() == req]
+        if len(exact) == 1:
+            return exact[0], None
+        base, sep, suffix = req.rpartition("-")
+        if sep and base and suffix in _AGY_EFFORT_SUFFIXES:
+            exact_base = [m for m in available_models if m.lower() == base]
+            if len(exact_base) == 1 and is_allowed_agy_audio_model(exact_base[0]):
+                return exact_base[0], suffix
+        raise _AgyRpcError(
+            f"unknown agy audio model {req_raw!r} (available: {', '.join(available_models)})",
+            source="config",
+        )
+    by_low = {m.lower(): m for m in available_models}
+    for cand in _AGY_AUDIO_PREFERRED_MODELS:
+        if cand in by_low:
+            return by_low[cand], None
+    raise _AgyRpcError(
+        "agy default audio models ('gemini-helium', 'gemini-4-hydrogen') are unavailable "
+        f"(available: {', '.join(available_models)})",
+        source="config",
+    )
+
+
 _AGY_EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "extra")
 
 
@@ -1090,6 +1341,7 @@ def _agy_match_effort(
     effort_explicit: bool,
     implied_effort: str | None,
     config_options: Sequence[Any],
+    effort_field: str = "refiner.effort",
 ) -> str | None:
     req_e = (effort or "").strip().lower()
     is_passthrough = req_e in ("", "default")
@@ -1097,7 +1349,7 @@ def _agy_match_effort(
     if effort_explicit and explicit_concrete and implied_effort:
         if _agy_canonical_effort_token(explicit_concrete) != _agy_canonical_effort_token(implied_effort):
             raise _AgyRpcError(
-                f"agy model {target_model!r} suffix effort {implied_effort!r} conflicts with refiner.effort={effort!r}",
+                f"agy model {target_model!r} suffix effort {implied_effort!r} conflicts with {effort_field}={effort!r}",
                 source="config",
             )
     if effort_explicit and explicit_concrete:
@@ -1269,6 +1521,7 @@ class _AgyWorker:
         self.loaded_sessions: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
         self.supports_system_prompt_append: bool = False
         self.supports_session_close: bool = False
+        self.supports_prompt_audio: bool = False
         self.last_active_mono: float = (
             time.monotonic() if last_active_mono is None else float(last_active_mono)
         )
@@ -1692,6 +1945,7 @@ class AgyRefiner(BaseRefiner):
         sleep_fn: Callable[[float], None] = time.sleep,
         rand_fn: Callable[[], float] = random.random,
         idle_ttl_sec: float = _AGY_IDLE_TTL_SEC,
+        audio_mode: bool = False,
     ) -> None:
         self.cfg = cfg
         self.env: Mapping[str, str] = os.environ if env is None else env
@@ -1700,6 +1954,7 @@ class AgyRefiner(BaseRefiner):
         self.clock_fn, self.sleep_fn, self.rand_fn = clock_fn, sleep_fn, rand_fn
         self.wall_clock_fn = wall_clock_fn
         self._idle_ttl_sec = max(0.0, float(idle_ttl_sec))
+        self._audio_mode = bool(audio_mode)
         self._closed = False
         self._threads_lock = threading.Lock()
         self._threads: OrderedDict[tuple[str, str], _AgyThreadState] = OrderedDict()
@@ -1856,6 +2111,9 @@ class AgyRefiner(BaseRefiner):
                 st.has_prior = False
                 st.eviction_epoch = 0
                 st.system_prompt_appended = False
+                st.audio_sec_total = 0.0
+                st.last_used_mono = 0.0
+                st.has_personal_history = False
             self._retired_sids.clear()
 
     def _queue_retired_sid(self, sid: str) -> None:
@@ -2425,6 +2683,13 @@ class AgyRefiner(BaseRefiner):
         expected_sys_prompt_appended: bool | None = None,
         resolved_model_out: list[str] | None = None,
         session_init_sec_out: list[float] | None = None,
+        require_audio: bool = False,
+        audio_block: Mapping[str, Any] | None = None,
+        prompt_tail_text: str = "",
+        allow_empty_output: bool = False,
+        use_audio_model_matcher: bool = False,
+        probe_session_only: bool = False,
+        media_cleanup_failed_out: list[bool] | None = None,
     ) -> tuple[str, str, str, _TokenUsageTuple, int]:
         """Run one ACP turn (reusing the warm ``agy acp`` worker when ``reuse_worker=True``)."""
         t_start = time.monotonic()
@@ -2432,6 +2697,9 @@ class AgyRefiner(BaseRefiner):
         eff_deadline = float(deadline) if deadline is not None else (t_start + timeout_s)
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
         use_reusable = bool(reuse_worker)
+        is_handshake_only = (
+            prompt_text is None and audio_block is None and not probe_session_only
+        )
 
         def _is_aborted() -> bool:
             return self._closed or (eff_cancelled is not None and eff_cancelled())
@@ -2440,7 +2708,13 @@ class AgyRefiner(BaseRefiner):
             raise _AgyRpcError("agy request cancelled before spawn", source="cancelled")
         if eff_deadline - time.monotonic() <= 0:
             raise _AgyRpcError(f"agy did not finish within {timeout_s:.1f}s", source="hard_timeout")
-        if prompt_text is not None and len(prompt_text.encode("utf-8")) > _AGY_MAX_PROMPT_BYTES:
+        # Guard ONLY UTF-8 text blocks against agy's 192 KB prompt truncation ceiling;
+        # base64 audio blocks are validated separately by WAV/MP3 chunking limits.
+        text_bytes = (
+            (len(prompt_text.encode("utf-8")) if prompt_text else 0)
+            + (len(prompt_tail_text.encode("utf-8")) if prompt_tail_text else 0)
+        )
+        if text_bytes > _AGY_MAX_PROMPT_BYTES:
             raise _AgyRpcError(
                 f"agy payload_too_large: prompt exceeds {_AGY_MAX_PROMPT_BYTES} UTF-8 bytes",
                 source="payload_too_large",
@@ -2604,7 +2878,21 @@ class AgyRefiner(BaseRefiner):
                 )
                 worker.supports_system_prompt_append = _agy_supports_system_prompt_append(init_res)
                 worker.supports_session_close = _agy_supports_session_close(init_res)
-                if prompt_text is None:
+                worker.supports_prompt_audio = _agy_supports_prompt_audio(init_res)
+                if require_audio:
+                    if not worker.supports_prompt_audio:
+                        raise _AgyRpcError(
+                            "agy CLI does not support ACP native audio "
+                            "(promptCapabilities.audio=true required); upgrade to agy >= 1.6.7",
+                            source="config",
+                        )
+                    if not worker.supports_system_prompt_append:
+                        raise _AgyRpcError(
+                            "agy CLI does not support ACP systemPrompt.append required for "
+                            "single-hop audio; upgrade to agy >= 1.6.7",
+                            source="config",
+                        )
+                if is_handshake_only:
                     if warm_backend and _agy_should_probe_session_list(init_res):
                         list_resp = chan.rpc_call("session/list", {})
                         list_err = list_resp.get("error")
@@ -2616,9 +2904,23 @@ class AgyRefiner(BaseRefiner):
                     turn_ok = True
                     return "", "", "", _EMPTY_USAGE, init_ms
                 init_ms = max(0, int(round((time.monotonic() - t_start) * 1000)))
-            elif prompt_text is None:
-                turn_ok = True
-                return "", "", "", _EMPTY_USAGE, 0
+            else:
+                if require_audio:
+                    if not worker.supports_prompt_audio:
+                        raise _AgyRpcError(
+                            "agy CLI does not support ACP native audio "
+                            "(promptCapabilities.audio=true required); upgrade to agy >= 1.6.7",
+                            source="config",
+                        )
+                    if not worker.supports_system_prompt_append:
+                        raise _AgyRpcError(
+                            "agy CLI does not support ACP systemPrompt.append required for "
+                            "single-hop audio; upgrade to agy >= 1.6.7",
+                            source="config",
+                        )
+                if is_handshake_only:
+                    turn_ok = True
+                    return "", "", "", _EMPTY_USAGE, 0
 
             if conversation_id and not reused_worker:
                 logger.info(
@@ -2674,25 +2976,33 @@ class AgyRefiner(BaseRefiner):
                         )
                     else:
                         new_params: dict[str, Any] = {"cwd": str(workdir), "mcpServers": []}
-                        expected_prefix = (
-                            f"{_AGY_PROMPT_PREFIX}{system_prompt_append}\n\n"
-                            if system_prompt_append
-                            else ""
-                        )
-                        if (
-                            expected_prefix
-                            and worker.supports_system_prompt_append
-                            and prompt_text is not None
-                            and prompt_text.startswith(expected_prefix)
-                        ):
-                            new_params["_meta"] = {
-                                "antigravity": {"systemPrompt": {"append": system_prompt_append}}
-                            }
-                            prompt_text = f"{_AGY_PROMPT_PREFIX}{prompt_text[len(expected_prefix):]}"
-                            if cold_task_reminder:
-                                prompt_text = _agy_replace_task_reminder(prompt_text, cold_task_reminder)
-                            if sys_prompt_appended_out is not None:
-                                sys_prompt_appended_out[0] = True
+                        if audio_block is not None:
+                            if system_prompt_append and worker.supports_system_prompt_append:
+                                new_params["_meta"] = {
+                                    "antigravity": {"systemPrompt": {"append": system_prompt_append}}
+                                }
+                                if sys_prompt_appended_out is not None:
+                                    sys_prompt_appended_out[0] = True
+                        else:
+                            expected_prefix = (
+                                f"{_AGY_PROMPT_PREFIX}{system_prompt_append}\n\n"
+                                if system_prompt_append
+                                else ""
+                            )
+                            if (
+                                expected_prefix
+                                and worker.supports_system_prompt_append
+                                and prompt_text is not None
+                                and prompt_text.startswith(expected_prefix)
+                            ):
+                                new_params["_meta"] = {
+                                    "antigravity": {"systemPrompt": {"append": system_prompt_append}}
+                                }
+                                prompt_text = f"{_AGY_PROMPT_PREFIX}{prompt_text[len(expected_prefix):]}"
+                                if cold_task_reminder:
+                                    prompt_text = _agy_replace_task_reminder(prompt_text, cold_task_reminder)
+                                if sys_prompt_appended_out is not None:
+                                    sys_prompt_appended_out[0] = True
                         sess_res = _unwrap_rpc(
                             chan.rpc_call(
                                 "session/new",
@@ -2718,15 +3028,22 @@ class AgyRefiner(BaseRefiner):
                     available_models = _agy_option_values(model_entry)
                     current_model = str(model_entry.get("currentValue") or "") if isinstance(model_entry, Mapping) else ""
 
-                    target_model, implied_effort = (
-                        _agy_match_model(
+                    if use_audio_model_matcher:
+                        target_model, implied_effort = _agy_match_audio_model(
                             requested_model,
                             available_models,
                             model_explicit=model_explicit,
                         )
-                        if requested_model.strip()
-                        else (current_model or None, None)
-                    )
+                    else:
+                        target_model, implied_effort = (
+                            _agy_match_model(
+                                requested_model,
+                                available_models,
+                                model_explicit=model_explicit,
+                            )
+                            if requested_model.strip()
+                            else (current_model or None, None)
+                        )
                     if (
                         not model_explicit
                         and target_model
@@ -2774,6 +3091,7 @@ class AgyRefiner(BaseRefiner):
                         effort_explicit=effort_explicit,
                         implied_effort=implied_effort,
                         config_options=config_options,
+                        effort_field="asr.effort" if use_audio_model_matcher else "refiner.effort",
                     )
                     if eff_tl is not None:
                         tl_entry = _agy_config_entry(config_options, "thought_level")
@@ -2831,18 +3149,55 @@ class AgyRefiner(BaseRefiner):
 
             if resolved_model and resolved_model_out is not None:
                 resolved_model_out[0] = resolved_model
+            if probe_session_only:
+                if worker.supports_session_close and worker.is_alive():
+                    try:
+                        self._close_session_on_worker(
+                            worker,
+                            sid,
+                            deadline=min(eff_deadline, time.monotonic() + _AGY_HOT_CLEANUP_MAX_SEC),
+                            is_aborted=_is_aborted,
+                        )
+                    except Exception:
+                        pass
+                turn_ok = True
+                return "", sid, resolved_model, _EMPTY_USAGE, init_ms
+
+            if audio_block is not None:
+                prompt_items: list[dict[str, Any]] = []
+                if prompt_text:
+                    prompt_items.append({"type": "text", "text": prompt_text})
+                prompt_items.append(dict(audio_block))
+                if prompt_tail_text:
+                    prompt_items.append({"type": "text", "text": prompt_tail_text})
+            else:
+                prompt_items = [{"type": "text", "text": prompt_text}]
+
+            audio_prompt_dispatched = False
+
+            def _on_first_write() -> None:
+                nonlocal audio_prompt_dispatched
+                audio_prompt_dispatched = True
+                if on_prompt_dispatch is not None:
+                    on_prompt_dispatch()
+
             chan.active_prompt_sid = sid
             try:
                 prompt_res = _unwrap_rpc(
                     chan.rpc_call(
                         "session/prompt",
-                        {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]},
-                        on_first_write=on_prompt_dispatch,
+                        {"sessionId": sid, "prompt": prompt_items},
+                        on_first_write=_on_first_write,
                     ),
                     "session/prompt",
                 )
             finally:
                 chan.active_prompt_sid = None
+                if audio_block is not None and audio_prompt_dispatched:
+                    if not _clean_uploaded_audio_files(worker.iso_root, sid):
+                        emergency_kill = True
+                        if media_cleanup_failed_out is not None and media_cleanup_failed_out:
+                            media_cleanup_failed_out[0] = True
             chan.check_tools_and_denial()
 
             stop_reason = prompt_res.get("stopReason")
@@ -2860,7 +3215,7 @@ class AgyRefiner(BaseRefiner):
                     raise _AgyRpcError(f"agy stopReason={s_low}", source=s_low)
                 raise _AgyRpcError("agy ACP unexpected stopReason", source="status")
 
-            if not out_text:
+            if not out_text and not allow_empty_output:
                 raise _AgyRpcError("agy returned an empty answer", source="empty")
             usage = _agy_convert_usage(prompt_res.get("usage"))
             if thought_stats_out is not None and len(thought_stats_out) >= 2:
@@ -2951,7 +3306,8 @@ class AgyRefiner(BaseRefiner):
                 self._worker_is_prewarm = True
                 worker_busy_marked = True
             workdir = self._ensure_agent_workdir()
-            prewarm_timeout = min(15.0, max(5.0, float(self.cfg.refiner.timeout_sec)))
+            cfg_tmo = self.cfg.asr.timeout_sec if self._audio_mode else self.cfg.refiner.timeout_sec
+            prewarm_timeout = min(15.0, max(5.0, float(cfg_tmo)))
             self._run_acp_session(
                 agy_bin=agy_bin,
                 workdir=workdir,
@@ -2959,6 +3315,7 @@ class AgyRefiner(BaseRefiner):
                 prompt_text=None,
                 reuse_worker=True,
                 warm_backend=True,
+                require_audio=self._audio_mode,
             )
             keep_worker = not self._closed and self._idle_ttl_sec > 0
         except Exception:
@@ -2991,7 +3348,20 @@ class AgyRefiner(BaseRefiner):
                 )[:160]
                 return "FAIL", 0, f"FAIL ({safe})"
             return "FAIL", 0, "FAIL (agy CLI not found in PATH)"
-        requested_model = self.cfg.refiner.effective_model("agy")
+        requested_model = (
+            self.cfg.asr.effective_model("agy")
+            if self._audio_mode
+            else self.cfg.refiner.effective_model("agy")
+        )
+        if self._audio_mode and not is_allowed_agy_audio_model(self.cfg.asr.model):
+            ms = _ms(t0, self.clock_fn)
+            safe = redact_secrets(
+                f"unsupported agy audio model {self.cfg.asr.model.strip()!r} "
+                "(only Gemini models are allowed; Claude and Orchestrator models are rejected)",
+                self.env,
+                cfg=self.cfg,
+            )[:160]
+            return "FAIL", ms, f"FAIL ({ms}ms: {safe})"
         timeout_s = max(0.05, float(timeout_sec))
         deadline = t0 + timeout_s
         eff_cancelled = _combine_cancel_check(None, cancel_token)
@@ -3016,6 +3386,37 @@ class AgyRefiner(BaseRefiner):
         try:
             workdir = self._ensure_agent_workdir()
             rem_timeout = max(0.01, deadline - self.clock_fn())
+            if self._audio_mode:
+                validate_effort_value(self.cfg.asr.effort, "asr.effort", allow_empty=True)
+                model_explicit = self.cfg.asr.has_explicit_model("agy")
+                requested_effort = self.cfg.asr.effective_effort("agy")
+                effort_explicit = self.cfg.asr.has_explicit_effort("agy")
+                _, _, resolved_model, _, _ = self._run_acp_session(
+                    agy_bin=agy_bin,
+                    workdir=workdir,
+                    timeout_sec=rem_timeout,
+                    prompt_text=None,
+                    requested_model=requested_model,
+                    model_explicit=model_explicit,
+                    requested_effort=requested_effort,
+                    effort_explicit=effort_explicit,
+                    reuse_worker=False,
+                    track_loaded_session=False,
+                    require_audio=True,
+                    use_audio_model_matcher=True,
+                    probe_session_only=True,
+                    cancel_token=cancel_token,
+                )
+                ms = _ms(t0, self.clock_fn)
+                shown_model = _agy_safe_model_label(
+                    resolved_model or requested_model, self.env, self.cfg
+                )
+                return (
+                    "OK",
+                    ms,
+                    f"OK ({ms}ms, ACP audio capability & auth verified: "
+                    f"model={shown_model}/{requested_effort}; inference not verified)",
+                )
             if not allow_inference:
                 _, _, _, _, _ = self._run_acp_session(
                     agy_bin=agy_bin,
@@ -3666,6 +4067,795 @@ class AgyRefiner(BaseRefiner):
                     worker_alive = self._worker is not None and self._worker.is_alive()
                 keep_worker = self._idle_ttl_sec > 0 and worker_alive
             return res
+        finally:
+            try:
+                if worker_busy_marked:
+                    self._release_busy_worker(keep_worker=keep_worker)
+            finally:
+                if worker_lock_acquired:
+                    self._worker_lock.release()
+                if thread_state is not None:
+                    thread_state.lock.release()
+
+    def _evict_secret_sid_on_live_worker(
+        self,
+        live_w: _AgyWorker,
+        sid: str,
+        *,
+        deadline: float | None = None,
+        is_aborted: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Close and hot-clean a secret-bearing session on ``live_w``; discard worker if unconfirmed."""
+        if not live_w.is_alive():
+            return False
+        iso_app_dir = self._get_iso_app_dir()
+        closed_ok, _retire = self._close_session_on_worker(
+            live_w, sid, deadline=deadline, is_aborted=is_aborted
+        )
+        if closed_ok and iso_app_dir is not None:
+            live_w.loaded_sessions.pop(sid, None)
+            skipped = _hot_clean_session_files(iso_app_dir, sid)
+            if skipped == 0:
+                return True
+            with self._state_lock:
+                self._hot_clean_skipped_errors += skipped
+        self._discard_worker(live_w, fast=True)
+        return False
+
+    def _resolve_audio_thread_key(
+        self,
+        *,
+        eff_mode: str,
+        session_key: str,
+        general_app_bucket: str,
+        origin_drifted: bool,
+        isolate_session: bool,
+    ) -> tuple[str, str] | None:
+        """Resolve isolated ``:audio`` thread-pool key (returns ``None`` when stateless)."""
+        if isolate_session:
+            return None
+        if eff_mode == "general":
+            gh_cfg = self.cfg.refiner.general_history
+            if not gh_cfg.enabled or origin_drifted:
+                return None
+            scope = (gh_cfg.scope or "global").strip().lower()
+            if scope == "global":
+                return (_AGY_GENERAL_AUDIO_GLOBAL_KEY, "general:audio")
+            if scope == "app":
+                bucket = (general_app_bucket or "").strip()
+                return (
+                    (f"{_AGY_GENERAL_AUDIO_APP_PREFIX}{bucket}", "general:audio")
+                    if bucket
+                    else None
+                )
+            return None
+        norm_skey = (session_key or "").strip()
+        return (norm_skey, f"{eff_mode}:audio") if norm_skey else None
+
+    def drop_audio_thread(
+        self,
+        *,
+        mode: str = "agent",
+        session_key: str = "",
+        general_app_bucket: str = "",
+        origin_drifted: bool = False,
+        isolate_session: bool = False,
+    ) -> bool:
+        """Evict and immediately close/hot-clean the active ``:audio`` session for the given scope."""
+        thread_key = self._resolve_audio_thread_key(
+            eff_mode=(mode or "agent").strip().lower() or "agent",
+            session_key=session_key,
+            general_app_bucket=general_app_bucket,
+            origin_drifted=origin_drifted,
+            isolate_session=isolate_session,
+        )
+        if thread_key is None:
+            return False
+        with self._threads_lock:
+            slot = self._threads.pop(thread_key, None)
+        if slot is None or not slot.conversation_id:
+            return False
+        old_sid = slot.conversation_id
+        slot.conversation_id = ""
+        slot.turn_count = 0
+        slot.audio_sec_total = 0.0
+        slot.last_used_mono = 0.0
+        slot.sent_blocks = ()
+        if self._worker_lock.acquire(timeout=_AGY_HOT_CLEANUP_MAX_SEC):
+            try:
+                with self._state_lock:
+                    live_w = self._worker
+                if live_w is not None and live_w.is_alive():
+                    self._evict_secret_sid_on_live_worker(live_w, old_sid)
+                else:
+                    self._queue_retired_sid(old_sid)
+            finally:
+                self._worker_lock.release()
+        else:
+            self._queue_retired_sid(old_sid)
+        return True
+
+    def transcribe_audio(
+        self,
+        audio_b64: str,
+        *,
+        mime_type: str = "audio/mpeg",
+        audio_duration_sec: float = 0.0,
+        context_blocks: Sequence[str] = (),
+        personal_log_blocks: Sequence[str] = (),
+        dynamic_tail: str = "",
+        mode: str = "agent",
+        session_key: str = "",
+        general_app_bucket: str = "",
+        general_history_eviction_epoch: int = 0,
+        origin_drifted: bool = False,
+        isolate_session: bool = False,
+        allow_fast: bool = False,
+        timeout_sec: float | None = None,
+        deadline: float | None = None,
+        context_chars: int = 0,
+        context_chunks: int = 0,
+        input_has_prior: bool = False,
+        has_vocabulary_hints: bool = False,
+        normalize_fn: Callable[[str], str] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+        cancel_token: CancelToken | None = None,
+        t0: float | None = None,
+    ) -> AsrResult:
+        """Single-hop native audio transcription + refinement via local ``agy acp`` (Branch A)."""
+        _ = allow_fast
+        validate_effort_value(self.cfg.asr.effort, "asr.effort", allow_empty=True)
+        requested_model = self.cfg.asr.effective_model("agy")
+        model_explicit = self.cfg.asr.has_explicit_model("agy")
+        requested_effort = self.cfg.asr.effective_effort("agy")
+        effort_explicit = self.cfg.asr.has_explicit_effort("agy")
+        start_ts = self.clock_fn() if t0 is None else float(t0)
+        eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
+        secrets_tuple: tuple[str, ...] = tuple(self.creds.all_secret_values())
+
+        def _is_aborted() -> bool:
+            return self._closed or (eff_cancelled is not None and eff_cancelled())
+
+        def _empty_asr(
+            *,
+            latency_ms: int | None = None,
+            retries: int = 0,
+            retry_reasons: Sequence[str] = (),
+            lock_wait_ms: int = 0,
+            session_init_ms: int = 0,
+        ) -> AsrResult:
+            return AsrResult(
+                text="",
+                provider=self.provider_name,
+                model=requested_model,
+                latency_ms=_ms(start_ts, self.clock_fn) if latency_ms is None else latency_ms,
+                is_single_hop_refined=True,
+                retries=retries,
+                context_chars=context_chars,
+                context_chunks=context_chunks,
+                retry_reasons=cap_asr_retry_reasons(retry_reasons),
+                lock_wait_ms=lock_wait_ms,
+                used_fast=False,
+                session_init_ms=max(0, int(session_init_ms)),
+            )
+
+        def _audio_err(
+            msg: str,
+            *,
+            retry_kind: str = "never",
+            retries_used: int = 0,
+            retry_reason: str = "retry_never",
+            retry_reasons: Sequence[str] = (),
+            request_sent: bool = False,
+        ) -> AgyAudioError:
+            return AgyAudioError(
+                msg,
+                env=self.env,
+                cfg=self.cfg,
+                extra_secrets=secrets_tuple,
+                retry_kind=retry_kind,
+                retries_used=retries_used,
+                retry_reason=retry_reason,
+                retry_reasons=retry_reasons,
+                request_sent=request_sent,
+            )
+
+        if not audio_b64:
+            return _empty_asr(latency_ms=0)
+        if _is_aborted():
+            return _empty_asr()
+        if model_explicit and not is_allowed_agy_audio_model(requested_model):
+            raise _audio_err(
+                f"unsupported agy audio model {requested_model!r} "
+                "(only Gemini models are allowed; Claude and Orchestrator models are rejected)",
+                retry_kind="never",
+            )
+
+        now = self.clock_fn()
+        eff_timeout = max(
+            0.005, float(self.cfg.asr.timeout_sec if timeout_sec is None else timeout_sec)
+        )
+        if deadline is not None:
+            if now >= deadline:
+                raise _audio_err(
+                    "agy audio transcribe timed out before request",
+                    retry_reason="budget_timeout",
+                )
+            overall_deadline = min(float(deadline), now + eff_timeout)
+        else:
+            overall_deadline = now + eff_timeout
+
+        agy_bin, explicit_err = inspect_agy_bin(self.env)
+        if not agy_bin:
+            if explicit_err:
+                raise _audio_err(
+                    f"agy unsafe CLI entry (AGY_BIN: {explicit_err})",
+                    retry_kind="never",
+                )
+            raise _audio_err(
+                "agy CLI not found in PATH (install Antigravity CLI or set AGY_BIN)",
+                retry_kind="never",
+            )
+        try:
+            workdir = self._ensure_agent_workdir()
+        except Exception as exc:
+            raise _audio_err(f"agy runtime workdir error: {exc}", retry_kind="never") from None
+
+        eff_mode = (mode or "agent").strip().lower() or "agent"
+        general_history_allowed = (
+            eff_mode == "general"
+            and bool(self.cfg.refiner.general_history.enabled)
+            and not origin_drifted
+            and not isolate_session
+        )
+        blocks = [str(b) for b in context_blocks if str(b).strip()]
+        has_input_vocab = bool(blocks) and _is_vocab_hints_block(blocks[0])
+        seed_personal_blocks = (
+            [str(b) for b in personal_log_blocks if str(b).strip()]
+            if general_history_allowed
+            else []
+        )
+        audio_block: dict[str, Any] = {
+            "type": "audio",
+            "data": audio_b64,
+            "mimeType": (mime_type or "audio/mpeg").strip() or "audio/mpeg",
+        }
+        sys_prompt = build_single_hop_audio_system_prompt(
+            mode=eff_mode,
+            extra_instructions=self.cfg.refiner.extra_instructions,
+            include_no_tools_note=True,
+            include_anti_compression=False,
+            has_personal_history=general_history_allowed,
+        )
+        prompt_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:16]
+        effort_key = f"{requested_effort}:{'1' if effort_explicit else '0'}"
+        thread_key = self._resolve_audio_thread_key(
+            eff_mode=eff_mode,
+            session_key=session_key,
+            general_app_bucket=general_app_bucket,
+            origin_drifted=origin_drifted,
+            isolate_session=isolate_session,
+        )
+        thread_state = self._get_thread_state(thread_key) if thread_key is not None else None
+        audio_reminder = (
+            SINGLE_HOP_MULTI_TURN_TASK_REMINDER
+            if thread_state is not None
+            else SINGLE_HOP_TASK_REMINDER
+        )
+        dur_s = max(0.0, float(audio_duration_sec))
+
+        lock_wait_ms = 0
+        if thread_state is not None:
+            t_slock0 = self.clock_fn()
+            lock_err = _agy_acquire_lock_until(
+                thread_state.lock, overall_deadline, self.clock_fn, _is_aborted
+            )
+            lock_wait_ms += _ms(t_slock0, self.clock_fn)
+            if lock_err == "cancelled":
+                return _empty_asr(lock_wait_ms=lock_wait_ms)
+            if lock_err:
+                raise _audio_err(
+                    f"agy audio timed out waiting for session lock (budget={eff_timeout:.2f}s)",
+                    retry_reason="budget_timeout",
+                )
+
+        worker_lock_acquired = False
+        worker_busy_marked = False
+        keep_worker = False
+        session_init_sec_box: list[float] = [0.0]
+        try:
+            t_wlock0 = self.clock_fn()
+            lock_err = _agy_acquire_lock_until(
+                self._worker_lock, overall_deadline, self.clock_fn, _is_aborted
+            )
+            lock_wait_ms += _ms(t_wlock0, self.clock_fn)
+            if lock_err == "cancelled":
+                return _empty_asr(lock_wait_ms=lock_wait_ms)
+            if lock_err:
+                raise _audio_err(
+                    f"agy audio timed out waiting for worker lock (budget={eff_timeout:.2f}s)",
+                    retry_reason="budget_timeout",
+                )
+            worker_lock_acquired = True
+
+            with self._state_lock:
+                self._cancel_idle_timer_locked()
+                if self._closed:
+                    return _empty_asr(lock_wait_ms=lock_wait_ms)
+                self._worker_busy = True
+                worker_busy_marked = True
+
+            max_retries = max(0, int(self.cfg.asr.max_retries))
+            attempt_no = 0
+            retries_used = 0
+            retry_reasons: list[str] = []
+            retired_in_turn: list[str] = []
+            resolved_model_box = [requested_model]
+
+            while True:
+                if _is_aborted():
+                    return _empty_asr(
+                        retries=retries_used,
+                        retry_reasons=retry_reasons,
+                        lock_wait_ms=lock_wait_ms,
+                        session_init_ms=max(0, int(round(session_init_sec_box[0] * 1000))),
+                    )
+                rem = overall_deadline - self.clock_fn()
+                if rem <= 0:
+                    raise _audio_err(
+                        f"agy audio did not finish within {eff_timeout:.1f}s",
+                        retries_used=retries_used,
+                        retry_reason="budget_timeout",
+                        retry_reasons=retry_reasons,
+                        request_sent=retries_used > 0,
+                    )
+                attempt_no += 1
+                thought_stats_box: list[int] = [0, 0]
+                media_cleanup_failed_box: list[bool] = [False]
+                thread_cleared = False
+
+                def _clear_audio_thread_state() -> None:
+                    nonlocal thread_cleared
+                    if thread_state is not None and not thread_cleared:
+                        thread_cleared = True
+                        old_cid = thread_state.conversation_id
+                        if old_cid and old_cid not in retired_in_turn:
+                            retired_in_turn.append(old_cid)
+                        thread_state.conversation_id = ""
+                        thread_state.turn_count = 0
+                        thread_state.sent_blocks = ()
+                        thread_state.has_prior = False
+                        thread_state.eviction_epoch = 0
+                        thread_state.system_prompt_appended = False
+                        thread_state.audio_sec_total = 0.0
+                        thread_state.last_used_mono = 0.0
+                        thread_state.has_personal_history = False
+
+                live_worker = self._reap_unusable_worker_locked(agy_bin=agy_bin, workdir=workdir)
+                resume_cid = ""
+                prev_turns = 0
+                prev_audio_sec = 0.0
+                prev_has_prior = False
+                prev_has_personal = False
+                delta_blocks: list[str] = []
+                now_mono = float(self.clock_fn())
+
+                if thread_state is not None and thread_state.conversation_id:
+                    idle_age = now_mono - thread_state.last_used_mono
+                    within_idle_ttl = (
+                        thread_state.last_used_mono > 0.0
+                        and 0.0 <= idle_age <= _AGY_AUDIO_SESSION_IDLE_TTL_SEC
+                    )
+                    can_reuse_meta = (
+                        live_worker is not None
+                        and thread_state.turn_count < _AGY_AUDIO_MAX_TURNS
+                        and thread_state.audio_sec_total < _AGY_AUDIO_MAX_CUMULATIVE_SEC
+                        and within_idle_ttl
+                        and thread_state.model == requested_model
+                        and thread_state.effort == effort_key
+                        and thread_state.prompt_hash == prompt_hash
+                        and (
+                            not general_history_allowed
+                            or thread_state.eviction_epoch == general_history_eviction_epoch
+                        )
+                    )
+                    if can_reuse_meta:
+                        ctx_ok, computed_delta = _compute_agy_context_delta(
+                            thread_state.sent_blocks, blocks
+                        )
+                        if ctx_ok:
+                            resume_cid = thread_state.conversation_id
+                            prev_turns = thread_state.turn_count
+                            prev_audio_sec = thread_state.audio_sec_total
+                            prev_has_prior = thread_state.has_prior
+                            prev_has_personal = thread_state.has_personal_history
+                            delta_blocks = computed_delta
+                        else:
+                            _clear_audio_thread_state()
+                    else:
+                        _clear_audio_thread_state()
+
+                wall_attempt_dl = overall_deadline if self.clock_fn is time.monotonic else None
+                track_sess = thread_state is not None
+
+                def _run_cold_audio() -> tuple[str, str, str, _TokenUsageTuple, int, bool, bool, bool]:
+                    leading_txt, kept_vocab, kept_prior, trimmed, static_trimmed = (
+                        _agy_fit_audio_text_blocks(
+                            blocks,
+                            seed_personal_blocks,
+                            dynamic_tail,
+                            audio_reminder,
+                            max_bytes=_AGY_MAX_PROMPT_BYTES,
+                        )
+                    )
+                    if trimmed:
+                        logger.info(
+                            "agy cold audio text trimmed to %d UTF-8 bytes "
+                            "(kept_vocab=%s, kept_prior=%s, static_trimmed=%s)",
+                            len(leading_txt.encode("utf-8")) + len(audio_reminder.encode("utf-8")),
+                            kept_vocab,
+                            kept_prior,
+                            static_trimmed,
+                        )
+                    can_commit = ((not has_input_vocab) or kept_vocab) and not (
+                        general_history_allowed and static_trimmed
+                    )
+                    rem_t = overall_deadline - self.clock_fn()
+                    if rem_t <= 0:
+                        raise _AgyRpcError(
+                            f"agy audio did not finish within {eff_timeout:.1f}s",
+                            source="hard_timeout",
+                        )
+                    sys_appended_box = [False]
+                    out_t, new_sid, new_mod, new_usage, new_init_ms = self._run_acp_session(
+                        agy_bin=agy_bin,
+                        workdir=workdir,
+                        timeout_sec=rem_t,
+                        deadline=wall_attempt_dl,
+                        prompt_text=leading_txt,
+                        requested_model=requested_model,
+                        model_explicit=model_explicit,
+                        requested_effort=requested_effort,
+                        effort_explicit=effort_explicit,
+                        conversation_id="",
+                        is_cancelled=is_cancelled,
+                        cancel_token=cancel_token,
+                        track_loaded_session=track_sess and can_commit,
+                        thought_stats_out=thought_stats_box,
+                        on_prompt_dispatch=_clear_audio_thread_state,
+                        system_prompt_append=sys_prompt,
+                        sys_prompt_appended_out=sys_appended_box,
+                        resolved_model_out=resolved_model_box,
+                        session_init_sec_out=session_init_sec_box,
+                        require_audio=True,
+                        audio_block=audio_block,
+                        prompt_tail_text=audio_reminder,
+                        allow_empty_output=True,
+                        use_audio_model_matcher=True,
+                        media_cleanup_failed_out=media_cleanup_failed_box,
+                    )
+                    _clear_audio_thread_state()
+                    return (
+                        out_t,
+                        new_sid,
+                        new_mod,
+                        new_usage,
+                        new_init_ms,
+                        kept_prior or input_has_prior,
+                        can_commit,
+                        bool(seed_personal_blocks),
+                    )
+
+                try:
+                    run_cold = not resume_cid
+                    resumed = False
+                    turn_has_prior = input_has_prior
+                    can_commit_sid = True
+                    turn_has_personal = bool(seed_personal_blocks)
+                    if resume_cid:
+                        tail_clean = (dynamic_tail or "").strip()
+                        warm_parts = [*delta_blocks, *([tail_clean] if tail_clean else [])]
+                        warm_leading = (
+                            f"{_AGY_PROMPT_PREFIX}" + "\n\n".join(warm_parts)
+                            if warm_parts
+                            else ""
+                        )
+                        warm_text_bytes = len(warm_leading.encode("utf-8")) + len(
+                            audio_reminder.encode("utf-8")
+                        )
+                        if warm_text_bytes > _AGY_MAX_PROMPT_BYTES:
+                            logger.info(
+                                "agy warm audio text delta (%d bytes) exceeds %d-byte limit; rebuilding cold session",
+                                warm_text_bytes,
+                                _AGY_MAX_PROMPT_BYTES,
+                            )
+                            _clear_audio_thread_state()
+                            run_cold = True
+                        else:
+                            try:
+                                rem_t = overall_deadline - self.clock_fn()
+                                if rem_t <= 0:
+                                    raise _AgyRpcError(
+                                        f"agy audio did not finish within {eff_timeout:.1f}s",
+                                        source="hard_timeout",
+                                    )
+                                out_txt, sid, res_mod, usage, init_ms = self._run_acp_session(
+                                    agy_bin=agy_bin,
+                                    workdir=workdir,
+                                    timeout_sec=rem_t,
+                                    deadline=wall_attempt_dl,
+                                    prompt_text=warm_leading,
+                                    requested_model=requested_model,
+                                    model_explicit=model_explicit,
+                                    requested_effort=requested_effort,
+                                    effort_explicit=effort_explicit,
+                                    conversation_id=resume_cid,
+                                    is_cancelled=is_cancelled,
+                                    cancel_token=cancel_token,
+                                    track_loaded_session=track_sess,
+                                    thought_stats_out=thought_stats_box,
+                                    on_prompt_dispatch=_clear_audio_thread_state,
+                                    expected_sys_prompt_appended=True,
+                                    resolved_model_out=resolved_model_box,
+                                    session_init_sec_out=session_init_sec_box,
+                                    require_audio=True,
+                                    audio_block=audio_block,
+                                    prompt_tail_text=audio_reminder,
+                                    allow_empty_output=True,
+                                    use_audio_model_matcher=True,
+                                    media_cleanup_failed_out=media_cleanup_failed_box,
+                                )
+                                _clear_audio_thread_state()
+                                resumed = True
+                                turn_has_prior = prev_has_prior or any(
+                                    b.startswith("<prior_session_reference") for b in delta_blocks
+                                )
+                                can_commit_sid = True
+                                turn_has_personal = prev_has_personal
+                            except _AgyRpcError as exc:
+                                if exc.source in ("filtered", "refusal"):
+                                    _clear_audio_thread_state()
+                                    raise
+                                if exc.source != "conversation":
+                                    raise
+                                logger.info(
+                                    "agy audio session/resume rejected (source=conversation); falling back to cold session"
+                                )
+                                _clear_audio_thread_state()
+                                thought_stats_box[:] = [0, 0]
+                                media_cleanup_failed_box[0] = False
+                                run_cold = True
+
+                    if run_cold:
+                        (
+                            out_txt,
+                            sid,
+                            res_mod,
+                            usage,
+                            init_ms,
+                            turn_has_prior,
+                            can_commit_sid,
+                            turn_has_personal,
+                        ) = _run_cold_audio()
+                        resumed = False
+                except _AgyRpcError as exc:
+                    if exc.source == "cancelled" or _is_aborted():
+                        return _empty_asr(
+                            retries=retries_used,
+                            retry_reasons=retry_reasons,
+                            lock_wait_ms=lock_wait_ms,
+                            session_init_ms=max(0, int(round(session_init_sec_box[0] * 1000))),
+                        )
+                    if exc.source in ("filtered", "refusal"):
+                        _clear_audio_thread_state()
+                    rkind = "never" if exc.source in _AGY_NON_RETRYABLE_SOURCES else "transient"
+                    rreason = (
+                        "budget_timeout"
+                        if (
+                            exc.source == "hard_timeout"
+                            and self.clock_fn() >= overall_deadline - 0.02
+                        )
+                        else ("transport_timeout" if exc.source == "hard_timeout" else f"retry_{rkind}")
+                    )
+                    err = _audio_err(
+                        str(exc),
+                        retry_kind=rkind,
+                        retries_used=retries_used,
+                        retry_reason=rreason,
+                        retry_reasons=retry_reasons,
+                        request_sent=True,
+                    )
+                    if rkind == "transient" and retries_used < max_retries and not _is_aborted():
+                        delay = compute_retry_delay(
+                            "transient", retries_used + 1, rand_fn=self.rand_fn
+                        )
+                        if (overall_deadline - self.clock_fn()) > max(0.02, delay + 0.01):
+                            if len(retry_reasons) < MAX_ASR_RETRY_REASONS and err.retry_reason:
+                                retry_reasons.append(err.retry_reason)
+                            retries_used += 1
+                            logger.warning(
+                                "refiner_retry_scheduled provider=agy model=%s stage=audio attempt=%d retries=%d/%d kind=%s status=- code=%s delay_ms=%d elapsed_ms=%d",
+                                _safe_refiner_log_model(
+                                    requested_model,
+                                    env=self.env,
+                                    cfg=self.cfg,
+                                    extra_secrets=secrets_tuple,
+                                ),
+                                attempt_no,
+                                retries_used,
+                                max_retries,
+                                _safe_refiner_log_kind(rkind),
+                                _safe_refiner_log_code(exc.source),
+                                max(0, int(round(delay * 1000))),
+                                _ms(start_ts, self.clock_fn),
+                            )
+                            sleep_cooperative(
+                                delay,
+                                sleep_fn=self.sleep_fn,
+                                is_cancelled=eff_cancelled,
+                                cancel_token=cancel_token,
+                            )
+                            continue
+                    err.retries_used = retries_used
+                    err.retry_reasons = cap_asr_retry_reasons(retry_reasons)
+                    raise err from None
+
+                if out_txt and _is_protocol_block_echo(
+                    out_txt,
+                    "",
+                    has_personal_history=turn_has_personal,
+                    strip_vocab_echo=has_vocabulary_hints,
+                ):
+                    with self._state_lock:
+                        live_w_echo = self._worker
+                    echo_secret = (
+                        redact_secrets(
+                            out_txt, self.env, cfg=self.cfg, extra_secrets=secrets_tuple
+                        )
+                        != out_txt
+                    )
+                    if sid and live_w_echo is not None and live_w_echo.is_alive():
+                        if echo_secret:
+                            self._evict_secret_sid_on_live_worker(
+                                live_w_echo, sid, is_aborted=_is_aborted
+                            )
+                        else:
+                            self._queue_retired_sid(sid)
+                            self._drain_retired_sessions_on_worker(
+                                live_w_echo, is_aborted=_is_aborted
+                            )
+                    raise _audio_err(
+                        "agy echoed protocol block",
+                        retry_kind="never",
+                        retries_used=retries_used,
+                        retry_reasons=retry_reasons,
+                        request_sent=True,
+                    )
+
+                normalized = (
+                    (
+                        normalize_fn(out_txt)
+                        if normalize_fn is not None
+                        else strip_lenticular_artifacts(out_txt).strip()
+                    )
+                    if out_txt
+                    else ""
+                )
+                eff_model_out = res_mod or resolved_model_box[0] or requested_model
+                in_tok, cached_tok, out_tok, rsn_tok = usage
+
+                media_failed = bool(media_cleanup_failed_box[0])
+                hit_secret = (
+                    bool(out_txt)
+                    and redact_secrets(
+                        out_txt, self.env, cfg=self.cfg, extra_secrets=secrets_tuple
+                    )
+                    != out_txt
+                ) or (
+                    bool(normalized)
+                    and redact_secrets(
+                        normalized, self.env, cfg=self.cfg, extra_secrets=secrets_tuple
+                    )
+                    != normalized
+                )
+                next_turns = (prev_turns + 1) if resumed else 1
+                next_audio_sec = (prev_audio_sec + dur_s) if resumed else dur_s
+
+                committed_sid = ""
+                if media_failed:
+                    # Worker was already discarded & cold-cleaned in _run_acp_session; retire session too.
+                    keep_worker = False
+                else:
+                    keep_worker = self._idle_ttl_sec > 0 and not self._closed
+                    if hit_secret:
+                        with self._state_lock:
+                            live_w_sec = self._worker
+                        if sid and live_w_sec is not None and live_w_sec.is_alive():
+                            if not self._evict_secret_sid_on_live_worker(
+                                live_w_sec, sid, is_aborted=_is_aborted
+                            ):
+                                keep_worker = False
+                        elif sid:
+                            self._queue_retired_sid(sid)
+                    elif (
+                        thread_state is not None
+                        and sid
+                        and normalized
+                        and can_commit_sid
+                        and next_turns < _AGY_AUDIO_MAX_TURNS
+                        and next_audio_sec < _AGY_AUDIO_MAX_CUMULATIVE_SEC
+                    ):
+                        committed_sid = sid
+                        thread_state.conversation_id = sid
+                        thread_state.turn_count = next_turns
+                        thread_state.sent_blocks = tuple(blocks)
+                        thread_state.model = requested_model
+                        thread_state.effort = effort_key
+                        thread_state.prompt_hash = prompt_hash
+                        thread_state.has_prior = turn_has_prior
+                        thread_state.eviction_epoch = (
+                            general_history_eviction_epoch if general_history_allowed else 0
+                        )
+                        thread_state.system_prompt_appended = True
+                        thread_state.audio_sec_total = next_audio_sec
+                        thread_state.last_used_mono = float(self.clock_fn())
+                        thread_state.has_personal_history = turn_has_personal
+                    elif sid:
+                        # Rotated (>= 8 turns or >= 600s), stateless, empty, or static-trimmed -> hot-clean.
+                        self._queue_retired_sid(sid)
+
+                    for old_cid in retired_in_turn:
+                        if old_cid and old_cid != committed_sid:
+                            self._queue_retired_sid(old_cid)
+
+                    if keep_worker:
+                        with self._state_lock:
+                            live_w = self._worker
+                        with self._threads_lock:
+                            has_retired = bool(self._retired_sids)
+                        if live_w is not None and live_w.is_alive() and has_retired:
+                            rem_overall = max(0.0, overall_deadline - self.clock_fn())
+                            hot_dl = (
+                                min(overall_deadline, time.monotonic() + _AGY_HOT_CLEANUP_MAX_SEC)
+                                if self.clock_fn is time.monotonic
+                                else (
+                                    time.monotonic()
+                                    + min(_AGY_HOT_CLEANUP_MAX_SEC, rem_overall)
+                                )
+                            )
+                            worker_ok = True
+                            try:
+                                worker_ok = self._drain_retired_sessions_on_worker(
+                                    live_w, deadline=hot_dl, is_aborted=_is_aborted
+                                )
+                            except Exception:
+                                self._discard_worker(live_w, fast=True)
+                                worker_ok = False
+                            if not worker_ok or not live_w.is_alive():
+                                keep_worker = False
+
+                return AsrResult(
+                    text=normalized,
+                    provider=self.provider_name,
+                    model=eff_model_out,
+                    latency_ms=_ms(start_ts, self.clock_fn),
+                    is_single_hop_refined=True,
+                    retries=retries_used,
+                    input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
+                    output_tokens=out_tok,
+                    reasoning_tokens=rsn_tok,
+                    context_chars=context_chars,
+                    context_chunks=context_chunks,
+                    retry_reasons=cap_asr_retry_reasons(retry_reasons),
+                    init_ms=init_ms,
+                    lock_wait_ms=lock_wait_ms,
+                    used_prior_session=turn_has_prior,
+                    thought_chunks=thought_stats_box[0],
+                    thought_chars=thought_stats_box[1],
+                    used_fast=False,
+                    session_init_ms=max(0, int(round(session_init_sec_box[0] * 1000))),
+                )
         finally:
             try:
                 if worker_busy_marked:

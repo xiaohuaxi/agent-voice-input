@@ -431,6 +431,7 @@ _REFINER_FALLBACK_COPY: dict[str, tuple[str, str]] = {
 _ASR_ERROR_COPY: dict[str, tuple[str, str]] = {
     "missing_ffmpeg": ("缺少 ffmpeg", "ffmpeg not found"),
     "missing_cli": ("缺少本地 CLI", "CLI not found"),
+    "upgrade": ("需升级 agy CLI", "upgrade agy CLI"),
     "missing_key": ("未配语音 Key", "missing ASR key"),
     "auth": ("语音鉴权失败", "ASR auth failed"),
     "billing": ("语音余额不足", "ASR balance low"),
@@ -478,6 +479,9 @@ def _classify_upstream_error(text: str) -> str:
         tok in low
         for tok in (
             "unknown agy model ",
+            "unknown agy audio model ",
+            "unsupported agy audio model ",
+            "agy default audio models ",
             "unknown codex-cli model ",
             "unknown codex-cli audio model ",
         )
@@ -563,6 +567,9 @@ def _classify_upstream_error(text: str) -> str:
             "no such model",
             "unknown model",
             "unknown agy model",
+            "unknown agy audio model",
+            "unsupported agy audio model",
+            "agy default audio models",
             "unknown codex-cli model",
             "unknown codex-cli audio model",
             "codex-cli default models",

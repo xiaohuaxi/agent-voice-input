@@ -182,10 +182,18 @@ def _run_wav_or_live(
             )
             return 1
         if not bool(pipe_pre["asr"]["ready"]):
-            if str(pipe_pre["asr"].get("provider") or "").strip().lower() == "codex-cli":
+            unready_asr_prov = str(pipe_pre["asr"].get("provider") or "").strip().lower()
+            if unready_asr_prov == "codex-cli":
                 rsn_codex = str(pipe_pre["asr"].get("reason") or "codex-cli audio is not ready")
                 print(
                     f"error: {rsn_codex} (run 'codex login' with a ChatGPT subscription or 'agent-voice-input doctor')",
+                    file=sys.stderr,
+                )
+                return 1
+            if unready_asr_prov == "agy":
+                rsn_agy = str(pipe_pre["asr"].get("reason") or "agy audio is not ready")
+                print(
+                    f"error: {rsn_agy} (install Antigravity CLI >= 1.6.7, set AGY_BIN, or run 'agent-voice-input doctor')",
                     file=sys.stderr,
                 )
                 return 1
@@ -808,6 +816,11 @@ def _format_start_unready_asr_warning(
         if isinstance(asr_sec, Mapping)
         else ""
     )
+    if asr_prov == "agy":
+        a_reason = str(asr_sec.get("reason") or "").strip() if isinstance(asr_sec, Mapping) else ""
+        if a_reason:
+            return f"agy audio is not ready ({a_reason}); run 'agent-voice-input doctor' for details"
+        return "agy CLI not found in PATH; install Antigravity CLI ('agy' >= 1.6.7), set AGY_BIN, or run 'agent-voice-input doctor'"
     if asr_prov == "codex-cli":
         c_state = str(asr_sec.get("codex_cli_state") or "").strip().lower() if isinstance(asr_sec, Mapping) else ""
         c_reason = str(asr_sec.get("reason") or "").strip() if isinstance(asr_sec, Mapping) else ""
@@ -1069,7 +1082,7 @@ def _cmd_start(
             not has_config_drift
             and isinstance(run_asr, Mapping)
             and run_asr.get("ready") is False
-            and run_asr_prov != "codex-cli"
+            and run_asr_prov not in ("codex-cli", "agy")
         ):
             _, _, _, asr_ready = _compute_local_pipe_info(probe_codex=False)
             if asr_ready is True:

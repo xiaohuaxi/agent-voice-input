@@ -122,6 +122,7 @@ from .daemon_pipeline import (
     _inline_hotwords_toast_hud_state,
     _should_emit_inline_hotwords_toast,
     _is_codex_cli_single_hop_asr,
+    _is_local_cli_single_hop_asr,
     _is_single_hop_asr_provider,
     _make_desktop_same_window_verifier,
     _make_pipeline_result,
@@ -582,13 +583,13 @@ class VoiceInputDaemon:
         self._refiner_env = ref_env
         self._owns_refiner: bool = refiner is None
         raw_ref_cfg = (cfg.refiner.provider or "auto").strip().lower()
-        explicit_codex_cli_asr = cfg.asr.canonical_provider() == "codex-cli"
+        explicit_local_cli_asr = cfg.asr.canonical_provider() in ("codex-cli", "agy")
         codex_auto_audio_candidate = (
             cfg.asr.canonical_provider() == "auto" and raw_ref_cfg == "codex-cli"
         )
         self._oauth_hot_reload_enabled: bool = (
             self._owns_refiner
-            and not explicit_codex_cli_asr
+            and not explicit_local_cli_asr
             and raw_ref_cfg in ("auto", "chatgpt", "codex")
         )
         self._oauth_auth_dir: Path | None = resolve_oauth_auth_dir(ref_env)
@@ -642,10 +643,10 @@ class VoiceInputDaemon:
                     self.resolved_refiner_provider = init_pipe_snap.provider
                     if self.resolved_refiner_provider == "chatgpt" and self._oauth_snapshot is None:
                         self._oauth_snapshot = init_oauth_snap
-                    bypass_for_codex_audio = _is_codex_cli_single_hop_asr(
+                    bypass_for_local_cli_audio = _is_local_cli_single_hop_asr(
                         cfg, asr_provider, resolved_asr_provider=init_pipe_snap.asr_provider
                     )
-                    if bypass_for_codex_audio:
+                    if bypass_for_local_cli_audio:
                         candidate = NoopRefiner()
                     else:
                         candidate = create_refiner(
@@ -656,7 +657,7 @@ class VoiceInputDaemon:
                             resolved_provider=self.resolved_refiner_provider,
                         )
                     if (
-                        not bypass_for_codex_audio
+                        not bypass_for_local_cli_audio
                         and self._oauth_auth_dir is not None
                         and init_oauth_snap is not None
                         and (
@@ -729,7 +730,7 @@ class VoiceInputDaemon:
         if (
             self._owns_refiner
             and not isinstance(self.refiner, _UnavailableRefiner)
-            and not self._is_codex_cli_single_hop_asr()
+            and not self._is_local_cli_single_hop_asr()
         ):
             actual_prov = self._actual_refiner_provider(self.refiner)
             if actual_prov and actual_prov != self.resolved_refiner_provider:
@@ -987,6 +988,9 @@ class VoiceInputDaemon:
     def _is_codex_cli_single_hop_asr(self) -> bool:
         return _is_codex_cli_single_hop_asr(self.cfg, self.asr_provider)
 
+    def _is_local_cli_single_hop_asr(self) -> bool:
+        return _is_local_cli_single_hop_asr(self.cfg, self.asr_provider)
+
     def _attach_codex_cli_status_listener(self, refiner: BaseRefiner | None) -> None:
         setter = getattr(refiner, "set_runtime_status_listener", None)
         if callable(setter):
@@ -1121,8 +1125,9 @@ class VoiceInputDaemon:
         return "", ""
 
     def _compute_recent_receiver_identity_locked(self) -> tuple[str, str, str]:
-        if self._is_codex_cli_single_hop_asr():
-            return "codex-cli", "", ""
+        if self._is_local_cli_single_hop_asr():
+            asr_prov = str(getattr(self.asr_provider, "provider_name", "") or "").strip().lower()
+            return (asr_prov or "codex-cli"), "", ""
         if (
             isinstance(self.refiner, _UnavailableRefiner)
             or self._general_history_identity_mismatch
@@ -2501,10 +2506,9 @@ class VoiceInputDaemon:
         eff_prov = str(asr_info.get("provider") or "").strip().lower()
         if not eff_prov:
             return False
-        if eff_prov == "codex-cli":
-            # codex-cli uses local ChatGPT subscription rather than an .env API key;
-            # never lock out hotkeys via missing_asr_key so transient startup probe errors
-            # or post-start `codex login` recover automatically at runtime.
+        if eff_prov in ("codex-cli", "agy"):
+            # Local CLI audio providers (codex-cli / agy) use local CLI logins rather than an .env API key;
+            # never lock out hotkeys via missing_asr_key so runtime auth/CLI errors surface accurately.
             return True
         if not bool(asr_info.get("ready")):
             return False
@@ -6209,7 +6213,7 @@ class VoiceInputDaemon:
             utt_history = self.general_history
             utt_recent: RecentUtteranceBuffer | None = self._recent_utterances
             if (
-                not self._is_codex_cli_single_hop_asr()
+                not self._is_local_cli_single_hop_asr()
                 and self._owns_refiner
                 and (
                     self._general_history_identity_mismatch

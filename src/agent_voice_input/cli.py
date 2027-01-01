@@ -38,7 +38,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_sub: bool = False) -> No
         "--asr",
         "--asr-provider",
         dest="asr",
-        help="Override Stage 1 ASR provider (auto|dashscope|doubao|openrouter|gemini|openai|deepseek|groq|siliconflow|openai-compatible|codex-cli)",
+        help="Override Stage 1 ASR provider (auto|dashscope|doubao|openrouter|gemini|openai|deepseek|groq|siliconflow|openai-compatible|codex-cli|agy)",
         **kw,
     )
     p.add_argument("--asr-model", dest="asr_model", help="Override Stage 1 ASR model", **kw)

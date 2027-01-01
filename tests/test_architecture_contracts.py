@@ -1822,10 +1822,10 @@ class TestProviderCompletenessContracts(unittest.TestCase):
         concrete_asr = VALID_ASR_PROVIDERS - {"auto"}
         self.assertEqual(set(DEFAULT_ASR_MODELS.keys()), concrete_asr)
         self.assertEqual(len(ASR_AUTO_PRIORITY), len(set(ASR_AUTO_PRIORITY)))
-        self.assertEqual(set(ASR_AUTO_PRIORITY), concrete_asr - {"codex-cli", "openai-compatible"})
+        self.assertEqual(set(ASR_AUTO_PRIORITY), concrete_asr - {"agy", "codex-cli", "openai-compatible"})
         self.assertEqual(
             set(DEFAULT_ASR_BASE_URLS.keys()),
-            concrete_asr - {"codex-cli", "dashscope", "openai-compatible"},
+            concrete_asr - {"agy", "codex-cli", "dashscope", "openai-compatible"},
         )
 
         # Populate synthetic hermetic env with every known vendor credential
@@ -1836,7 +1836,7 @@ class TestProviderCompletenessContracts(unittest.TestCase):
         creds = resolve_credentials(Config(), hermetic_env)
 
         for prov in sorted(concrete_asr):
-            if prov != "codex-cli":
+            if prov not in ("agy", "codex-cli"):
                 self.assertIsNotNone(
                     creds.for_provider(prov),
                     f"ProviderCredentials.for_provider({prov!r}) returned None",

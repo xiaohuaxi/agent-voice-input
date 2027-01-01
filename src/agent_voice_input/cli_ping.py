@@ -108,6 +108,8 @@ def _provider_auth_fix_hint(
         if stage == "asr":
             return "run 'codex login' (with a ChatGPT subscription)"
         return "run 'codex login' (with a ChatGPT subscription) or 'agent-voice-input auth login'"
+    if prov == "agy":
+        return "run 'agy login'"
     cred_key = "doubao_key" if prov == "doubao" else prov
     envs = CREDENTIAL_ENV_ORDER.get(cred_key)
     if envs:
@@ -687,10 +689,52 @@ def _probe_stage_ping(
         finally:
             ref_codex.close()
     if prov == "agy":
-        from .refiner_agy import AgyRefiner
-
         agy_budget = max(0.05, float(timeout_sec))
         raw_target = (target_model or "").strip()
+        if stage == "asr":
+            from .asr_providers import AgyAudioProvider
+            from .config import ConfigError
+
+            model_for_ping = (
+                raw_target
+                if (
+                    raw_target
+                    and (
+                        cfg.asr.has_explicit_model("agy")
+                        or raw_target != cfg.asr.effective_model("agy")
+                    )
+                )
+                else ""
+            )
+            effort_for_ping = (
+                cfg.asr.effort if cfg.asr.has_explicit_effort("agy") else ""
+            )
+            ping_cfg = dataclasses.replace(
+                cfg,
+                asr=dataclasses.replace(
+                    cfg.asr,
+                    provider="agy",
+                    model=model_for_ping,
+                    effort=effort_for_ping,
+                    timeout_sec=min(float(cfg.asr.timeout_sec), agy_budget),
+                ),
+                refiner=dataclasses.replace(cfg.refiner, fast=False),
+            )
+            try:
+                asr_agy = AgyAudioProvider(ping_cfg, creds, env=env)
+            except ConfigError as exc:
+                safe = redact_secrets(str(exc), env, cfg=cfg)
+                return "FAIL", 0, f"FAIL ({safe})"
+            try:
+                return asr_agy.probe_ping(
+                    timeout_sec=agy_budget,
+                    cancel_token=cancel_token,
+                )
+            finally:
+                asr_agy.close()
+
+        from .refiner_agy import AgyRefiner
+
         model_for_ping = (
             eff_model
             if (
@@ -709,6 +753,7 @@ def _probe_stage_ping(
                 provider="agy",
                 model=model_for_ping,
                 effort=effort_for_ping,
+                fast=False,
                 timeout_sec=min(float(cfg.refiner.timeout_sec), agy_budget),
             ),
         )

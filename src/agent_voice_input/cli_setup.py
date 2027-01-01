@@ -48,6 +48,7 @@ def _render_init_config_toml(
         'trigger_mode = "tap_toggle"\n\n'
         "[asr]\n"
         '# "auto" prefers the owning provider when an explicit `model` unambiguously matches a configured key; otherwise selects the first configured API key: openrouter -> dashscope -> doubao -> deepseek -> openai -> gemini -> groq -> siliconflow\n'
+        '# Optional zero-API-key single-hop opt-in (excluded from "auto" for agy): provider = "agy" (fast, default gemini-helium, requires agy >= 1.6.7) or provider = "codex-cli" (ChatGPT subscription; two-stage ASR+refiner remains recommended for heavy dictation)\n'
         f'provider = "{asr_provider}"\n\n'
         '# Thinking budget: "" (recommended low-latency default: "none") | "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"\n'
         '# effort = ""\n\n'
@@ -1193,11 +1194,14 @@ def _cmd_init(
         else f"{doc_cmd} && {start_cmd}"
     )
     asr_info = pipe.get("asr") if isinstance(pipe.get("asr"), Mapping) else {}
-    asr_is_codex_cli = str(asr_info.get("provider") or "").strip().lower() == "codex-cli"
+    asr_prov_low = str(asr_info.get("provider") or "").strip().lower()
+    asr_is_codex_cli = asr_prov_low == "codex-cli"
+    asr_is_agy = asr_prov_low == "agy"
+    asr_is_local_cli = asr_prov_low in ("codex-cli", "agy")
     ref_info = pipe.get("refiner") if isinstance(pipe.get("refiner"), Mapping) else {}
     ref_unsafe_err = str(ref_info.get("unsafe_cli_error") or "").strip()
     ref_unsafe_var = str(ref_info.get("unsafe_cli_var") or "").strip()
-    if str(ref_info.get("provider") or "") != "agy":
+    if str(ref_info.get("provider") or "") != "agy" and not asr_is_agy:
         from .config import inspect_agy_bin
 
         _, agy_env_err = inspect_agy_bin(eff_env)
@@ -1205,7 +1209,7 @@ def _cmd_init(
             print(
                 _kv_line(
                     "Warning",
-                    f'AGY_BIN is unsafe ({agy_env_err}); fix or unset AGY_BIN before enabling refiner.provider = "agy"',
+                    f'AGY_BIN is unsafe ({agy_env_err}); fix or unset AGY_BIN before enabling provider = "agy"',
                 )
             )
     print()
@@ -1219,7 +1223,7 @@ def _cmd_init(
                 )
             )
         elif host_dep_missing:
-            asr_ready_lbl = "Stage 1 ASR ready" if asr_is_codex_cli else "Stage 1 key found"
+            asr_ready_lbl = "Stage 1 ASR ready" if asr_is_local_cli else "Stage 1 key found"
             print(_kv_line("Status", f"{asr_ready_lbl}, but host dependency missing (see Warning above)"))
         else:
             print(_kv_line("Status", "ready out of the box (local check; run 'doctor --ping' to verify connectivity)"))
@@ -1308,6 +1312,23 @@ def _cmd_init(
         for row in _format_pipeline_rows(pipe, cfg=eff_cfg, creds=creds, env=eff_env, show_auto_source=True):
             print(row)
         print(_kv_line("Next", next_codex))
+    elif asr_is_agy:
+        asr_unsafe_err = str(asr_info.get("unsafe_cli_error") or "").strip()
+        asr_unsafe_var = str(asr_info.get("unsafe_cli_var") or "").strip() or "AGY_BIN"
+        if asr_unsafe_err:
+            print(
+                _kv_line(
+                    "Status",
+                    f"Stage 1 {asr_unsafe_var} path is unsafe (fix before starting)",
+                )
+            )
+            next_agy = f"fix {asr_unsafe_var} (or switch [asr].provider), then run '{doc_cmd}'"
+        else:
+            print(_kv_line("Status", 'asr.provider = "agy" configured, but \'agy\' CLI not found in PATH'))
+            next_agy = f"install Antigravity CLI ('agy' >= 1.6.7) or set AGY_BIN (or switch [asr].provider), then run '{doc_cmd}'"
+        for row in _format_pipeline_rows(pipe, cfg=eff_cfg, creds=creds, env=eff_env, show_auto_source=True):
+            print(row)
+        print(_kv_line("Next", next_agy))
     else:
         if stage2_only := _stage2_only_key_labels(eff_cfg, creds):
             key_names = ", ".join(stage2_only)
@@ -1342,6 +1363,7 @@ def _cmd_init(
             f"{open_line}\n"
             f"{pad}   - Mainland China: DASHSCOPE_API_KEY (https://bailian.console.aliyun.com/) or DEEPSEEK_API_KEY\n"
             f"{pad}   - Global:         OPENROUTER_API_KEY (https://openrouter.ai/keys), OPENAI_API_KEY, or GEMINI_API_KEY\n"
+            f'{pad}   - Zero-API-key:   set [asr] provider = "agy" (fast, agy >= 1.6.7) or "codex-cli" (ChatGPT)\n'
             f"{pad}2. Verify & start: {verify_and_start_cmd}"
         )
 

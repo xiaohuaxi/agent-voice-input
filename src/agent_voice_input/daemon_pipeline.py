@@ -858,6 +858,26 @@ def _is_single_hop_asr_provider(eff_asr: BaseAsrProvider) -> bool:
     )
 
 
+_LOCAL_CLI_SINGLE_HOP_ASR_PROVIDERS: frozenset[str] = frozenset({"codex-cli", "agy"})
+
+
+def _is_local_cli_single_hop_asr(
+    cfg: Config,
+    asr_provider: Any = None,
+    *,
+    resolved_asr_provider: str = "",
+) -> bool:
+    """Return True when Stage 1 runs a local CLI native audio single-hop provider (Stage 2 uses NoopRefiner, max 1 worker)."""
+    if cfg.refiner.force_on_single_hop:
+        return False
+    if asr_provider is not None:
+        prov = str(getattr(asr_provider, "provider_name", "") or "").strip().lower()
+        return prov in _LOCAL_CLI_SINGLE_HOP_ASR_PROVIDERS and bool(
+            getattr(asr_provider, "single_hop", False)
+        )
+    return (resolved_asr_provider or "").strip().lower() in _LOCAL_CLI_SINGLE_HOP_ASR_PROVIDERS
+
+
 def _is_codex_cli_single_hop_asr(
     cfg: Config,
     asr_provider: Any = None,
@@ -3463,7 +3483,7 @@ def run_pipeline_once(
     owns_refiner = refiner is None
     if refiner is not None:
         eff_refiner = refiner
-    elif _is_codex_cli_single_hop_asr(cfg, eff_asr):
+    elif _is_local_cli_single_hop_asr(cfg, eff_asr):
         eff_refiner = NoopRefiner()
     else:
         eff_refiner = create_refiner(

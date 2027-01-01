@@ -1,0 +1,1419 @@
+"""Offline unit tests for explicit opt-in ``[asr] provider = 'agy'`` native audio single-hop."""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest.mock import patch
+import wave
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from agent_voice_input import _os_compat, cli, cli_common, cli_doctor, cli_ping, cli_run, cli_setup, hud  # noqa: E402
+from agent_voice_input.asr_base import AsrError, AsrRechunkRequiredError, effective_single_hop_timeout_sec  # noqa: E402
+from agent_voice_input.asr_providers import (  # noqa: E402
+    AGY_ASR_MAX_CHUNK_SEC,
+    AgyAudioProvider,
+    create_asr_provider,
+)
+from agent_voice_input.audio_proc import AudioError, SINGLE_HOP_MAX_CHUNK_SEC  # noqa: E402
+from agent_voice_input.config import (  # noqa: E402
+    ASR_AUTO_PRIORITY,
+    DEFAULT_ASR_EFFORTS,
+    DEFAULT_ASR_MODELS,
+    DEFAULT_REFINER_MODELS,
+    VALID_ASR_PROVIDERS,
+    AsrConfig,
+    Config,
+    ConfigError,
+    GeneralHistoryConfig,
+    RefinerConfig,
+    _validate_config,
+    explain_pipeline_selection,
+    inspect_local_cli_refiner_unsafe_error,
+    is_allowed_agy_audio_model,
+    load_config,
+    resolve_asr_api,
+    resolve_credentials,
+    select_asr_provider,
+)
+from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
+from agent_voice_input.daemon_pipeline import _transcribe_wav_chunks, run_pipeline_once  # noqa: E402
+from agent_voice_input.general_history import GeneralHistoryStore  # noqa: E402
+from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
+from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
+from agent_voice_input.refiner_agy import (  # noqa: E402
+    _AGY_AUDIO_MAX_CUMULATIVE_SEC,
+    _AGY_AUDIO_MAX_TURNS,
+    _AGY_AUDIO_SESSION_IDLE_TTL_SEC,
+    _AGY_AUDIO_UPLOADED_DIR_NAME,
+    _AGY_ISO_APP_DIR_NAME,
+    _AGY_MAX_PROMPT_BYTES,
+    AgyRefiner,
+    _AgyRpcError,
+    _agy_fit_audio_text_blocks,
+    _agy_match_audio_model,
+    _agy_supports_prompt_audio,
+    _clean_uploaded_audio_files,
+)
+from agent_voice_input.refiner_core import NoopRefiner  # noqa: E402
+from agent_voice_input.transcribe import transcribe_audio  # noqa: E402
+from tests._win_test_helpers import write_fake_python_cli  # noqa: E402
+
+
+def _make_wav_bytes(duration_sec: float = 0.25, sample_rate: int = 16000, amp: int = 1800) -> bytes:
+    n_samples = max(160, int(round(duration_sec * sample_rate)))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(struct.pack("<h", amp) * n_samples)
+    return buf.getvalue()
+
+
+FAKE_AUDIO_AGY_SCRIPT = textwrap.dedent(
+    """\
+    import base64
+    import json
+    import os
+    import sys
+
+    CFG_PATH = {cfg_path!r}
+    LOG_PATH = {log_path!r}
+    STATE_PATH = {state_path!r}
+
+    def _load_cfg():
+        with open(CFG_PATH, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _log(entry):
+        payload = (json.dumps(entry, ensure_ascii=False) + "\\n").encode("utf-8")
+        with open(LOG_PATH, "ab") as fh:
+            fh.write(payload)
+            fh.flush()
+
+    def _load_state():
+        if os.path.exists(STATE_PATH):
+            with open(STATE_PATH, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        return {{"spawns": 0, "sessions": 0, "prompts": 0}}
+
+    def _save_state(st):
+        tmp = STATE_PATH + "." + str(os.getpid()) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+        os.replace(tmp, STATE_PATH)
+
+    def _send(obj):
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+        sys.stdout.flush()
+
+    cfg = _load_cfg()
+    st = _load_state()
+    st["spawns"] = st.get("spawns", 0) + 1
+    spawn_idx = st["spawns"]
+    _save_state(st)
+
+    iso_gemini_dir = ""
+    iso_app_name = ""
+    for i, arg in enumerate(sys.argv[1:]):
+        if arg == "--gemini-dir" and i + 2 < len(sys.argv):
+            iso_gemini_dir = sys.argv[i + 2]
+        elif arg == "--app-data-dir" and i + 2 < len(sys.argv):
+            iso_app_name = sys.argv[i + 2]
+    iso_app_dir = os.path.join(iso_gemini_dir, iso_app_name) if (iso_gemini_dir and iso_app_name) else ""
+
+    _log({{"event": "spawn", "spawn_idx": spawn_idx, "argv": sys.argv[1:], "iso_app_dir": iso_app_dir}})
+
+    if cfg.get("unknown_iso_flag"):
+        sys.stderr.write("Error: unknown flag: --gemini-dir\\n")
+        sys.stderr.flush()
+        sys.exit(2)
+
+    raw_models = cfg.get("models", ["gemini-helium", "gemini-4-hydrogen", "gemini-4-carbon"])
+    model_options = [{{"value": m, "name": m}} for m in raw_models]
+    tl_options = [
+        {{"value": "low", "name": "Low"}},
+        {{"value": "medium", "name": "Medium"}},
+        {{"value": "high", "name": "High"}},
+    ]
+    sessions_cfg = {{}}
+
+    def _cfg_opts(sid):
+        cur_m, cur_tl = sessions_cfg.get(sid, (raw_models[0] if raw_models else "gemini-helium", "high"))
+        return [
+            {{"id": "model", "currentValue": cur_m, "options": model_options}},
+            {{"id": "thought_level", "currentValue": cur_tl, "options": tl_options}},
+        ]
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {{}}
+        cfg = _load_cfg()
+
+        if method == "initialize":
+            agent_caps = {{
+                "sessionCapabilities": {{"resume": {{}}, "list": {{}}}},
+                "_meta": {{"antigravity": {{"systemPrompt": {{"append": bool(cfg.get("supports_sys_append", True))}}}}}},
+            }}
+            if cfg.get("supports_close", True):
+                agent_caps["sessionCapabilities"]["close"] = {{}}
+            audio_cap = cfg.get("prompt_audio_cap", True)
+            if audio_cap != "__omit__":
+                agent_caps["promptCapabilities"] = {{"audio": audio_cap}}
+            _log({{"event": "rpc", "method": "initialize", "spawn_idx": spawn_idx}})
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentCapabilities": agent_caps}}}})
+            continue
+
+        if method == "session/list":
+            _log({{"event": "rpc", "method": "session/list", "spawn_idx": spawn_idx}})
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessions": []}}}})
+            continue
+
+        if method == "session/new":
+            st = _load_state()
+            st["sessions"] = st.get("sessions", 0) + 1
+            sid = f"sess-{{st['sessions']}}"
+            _save_state(st)
+            sessions_cfg[sid] = (raw_models[0] if raw_models else "gemini-helium", "high")
+            meta = params.get("_meta") or {{}}
+            ag_meta = meta.get("antigravity") or {{}}
+            sys_app = (ag_meta.get("systemPrompt") or {{}}).get("append", "")
+            _log({{
+                "event": "rpc",
+                "method": "session/new",
+                "spawn_idx": spawn_idx,
+                "sid": sid,
+                "has_sys_append": bool(sys_app),
+                "sys_append_len": len(sys_app),
+                "sys_append_preview": sys_app[:160],
+            }})
+            if iso_app_dir:
+                os.makedirs(os.path.join(iso_app_dir, "brain", sid, ".user_uploaded"), exist_ok=True)
+                os.makedirs(os.path.join(iso_app_dir, "conversations"), exist_ok=True)
+                with open(os.path.join(iso_app_dir, "conversations", f"{{sid}}.pb"), "wb") as fh:
+                    fh.write(b"fake-conv")
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": _cfg_opts(sid)}}}})
+            continue
+
+        if method == "session/resume":
+            sid = str(params.get("sessionId") or "")
+            _log({{"event": "rpc", "method": "session/resume", "spawn_idx": spawn_idx, "sid": sid}})
+            if cfg.get("resume_miss"):
+                _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32602, "message": "session not found"}}}})
+                continue
+            if sid not in sessions_cfg:
+                sessions_cfg[sid] = (raw_models[0] if raw_models else "gemini-helium", "high")
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid, "configOptions": _cfg_opts(sid)}}}})
+            continue
+
+        if method == "session/set_config_option":
+            sid = str(params.get("sessionId") or "")
+            cid = str(params.get("configId") or "")
+            val = str(params.get("value") or "")
+            cur_m, cur_tl = sessions_cfg.get(sid, (raw_models[0] if raw_models else "gemini-helium", "high"))
+            if cid == "model":
+                cur_m = val
+            elif cid == "thought_level":
+                cur_tl = val
+            sessions_cfg[sid] = (cur_m, cur_tl)
+            _log({{"event": "rpc", "method": "session/set_config_option", "sid": sid, "configId": cid, "value": val}})
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{"configOptions": _cfg_opts(sid)}}}})
+            continue
+
+        if method == "session/close":
+            sid = str(params.get("sessionId") or "")
+            _log({{"event": "rpc", "method": "session/close", "spawn_idx": spawn_idx, "sid": sid}})
+            if cfg.get("close_error"):
+                _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32603, "message": "close failed"}}}})
+                continue
+            _send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+            continue
+
+        if method == "session/prompt":
+            st = _load_state()
+            st["prompts"] = st.get("prompts", 0) + 1
+            p_idx = st["prompts"]
+            _save_state(st)
+            sid = str(params.get("sessionId") or "")
+            items = params.get("prompt") or []
+            compact_items = []
+            audio_mime = ""
+            audio_b64_len = 0
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                if it.get("type") == "audio":
+                    audio_mime = str(it.get("mimeType") or "")
+                    data_str = str(it.get("data") or "")
+                    audio_b64_len = len(data_str)
+                    # Verify raw base64 decodes cleanly (no data: prefix).
+                    decoded_len = len(base64.b64decode(data_str.encode("ascii")))
+                    compact_items.append({{"type": "audio", "mimeType": audio_mime, "b64_len": audio_b64_len, "decoded_len": decoded_len}})
+                else:
+                    txt = str(it.get("text") or "")
+                    compact_items.append({{"type": "text", "text": txt[:400], "utf8_bytes": len(txt.encode("utf-8"))}})
+
+            uploaded_dir = os.path.join(iso_app_dir, "brain", sid, ".user_uploaded") if (iso_app_dir and sid) else ""
+            if uploaded_dir and cfg.get("write_uploaded_file", True):
+                os.makedirs(uploaded_dir, exist_ok=True)
+                ext = "mp3" if "mpeg" in audio_mime else "wav"
+                with open(os.path.join(uploaded_dir, f"turn_{{p_idx}}.{{ext}}"), "wb") as fh:
+                    fh.write(b"fake-audio-payload")
+                if cfg.get("write_extra_uploaded_subdir") == p_idx:
+                    os.makedirs(os.path.join(uploaded_dir, "unexpected_dir"), exist_ok=True)
+
+            _log({{
+                "event": "rpc",
+                "method": "session/prompt",
+                "spawn_idx": spawn_idx,
+                "prompt_idx": p_idx,
+                "sid": sid,
+                "items": compact_items,
+                "uploaded_dir": uploaded_dir,
+            }})
+
+            if cfg.get("auth_error"):
+                _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32000, "message": "Authentication required"}}}})
+                continue
+
+            if cfg.get("transient_error_once") and p_idx == 1:
+                _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32001, "message": "upstream 503"}}}})
+                continue
+
+            if cfg.get("always_rpc_error"):
+                _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32001, "message": "upstream error"}}}})
+                continue
+
+            if cfg.get("emit_tool_call"):
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{"sessionId": sid, "update": {{"sessionUpdate": "tool_call", "name": "bash"}}}},
+                }})
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+                continue
+
+            if cfg.get("emit_tool_call_update"):
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{"sessionId": sid, "update": {{"sessionUpdate": "tool_call_update"}}}},
+                }})
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+                continue
+
+            if cfg.get("emit_permission_request"):
+                _send({{
+                    "jsonrpc": "2.0",
+                    "id": 9001,
+                    "method": "session/request_permission",
+                    "params": {{"options": [{{"optionId": "reject-once", "kind": "reject_once"}}]}},
+                }})
+                # Wait for client rejection response before finishing turn.
+                _ = sys.stdin.readline()
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+                continue
+
+            if cfg.get("stop_reason") == "refusal":
+                _send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "refusal"}}}})
+                continue
+
+            if cfg.get("safety_filter"):
+                _send({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {{"code": -32001, "message": "blocked by SAFETY filter", "data": {{"finishReason": "SAFETY"}}}},
+                }})
+                continue
+
+            replies = cfg.get("replies")
+            if isinstance(replies, list) and p_idx - 1 < len(replies):
+                reply_text = str(replies[p_idx - 1])
+            elif "reply_text" in cfg:
+                reply_text = str(cfg["reply_text"])
+            else:
+                reply_text = f"audio-reply-{{p_idx}}"
+
+            if reply_text:
+                _send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{
+                        "sessionId": sid,
+                        "update": {{
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {{"type": "text", "text": reply_text}},
+                        }},
+                    }},
+                }})
+            _send({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "stopReason": cfg.get("stop_reason", "end_turn"),
+                    "usage": {{"inputTokens": 120, "cachedReadTokens": 80 if p_idx > 1 else 0, "outputTokens": 15}},
+                }},
+            }})
+            continue
+
+        _send({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32601, "message": f"unknown method {{method}}"}}}})
+    """
+)
+
+
+class _FakeAgyHarness:
+    """Self-contained cross-platform fake ``agy`` CLI fixture."""
+
+    def __init__(self, tmpdir: Path, initial_cfg: dict | None = None) -> None:
+        self.tmpdir = tmpdir
+        self.cfg_path = tmpdir / "fake_agy_cfg.json"
+        self.log_path = tmpdir / "fake_agy_log.jsonl"
+        self.state_path = tmpdir / "fake_agy_state.json"
+        self.runtime_dir = tmpdir / "runtime"
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        self.set_cfg(initial_cfg or {})
+        script = FAKE_AUDIO_AGY_SCRIPT.format(
+            cfg_path=str(self.cfg_path),
+            log_path=str(self.log_path),
+            state_path=str(self.state_path),
+        )
+        self.bin_path = write_fake_python_cli(tmpdir, "agy", script)
+        self.env: dict[str, str] = {
+            "AGY_BIN": str(self.bin_path),
+            "PATH": os.environ.get("PATH", ""),
+            "AGENT_VOICE_INPUT_RUNTIME_DIR": str(self.runtime_dir),
+            "HOME": str(tmpdir),
+        }
+        if os.name == "nt":
+            for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP"):
+                if k in os.environ:
+                    self.env[k] = os.environ[k]
+
+    def set_cfg(self, data: dict) -> None:
+        self.cfg_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def events(self) -> list[dict]:
+        if not self.log_path.exists():
+            return []
+        out: list[dict] = []
+        for ln in self.log_path.read_text(encoding="utf-8").splitlines():
+            ln = ln.strip()
+            if ln:
+                out.append(json.loads(ln))
+        return out
+
+    def rpc_events(self, method: str | None = None) -> list[dict]:
+        evs = [e for e in self.events() if e.get("event") == "rpc"]
+        if method is not None:
+            evs = [e for e in evs if e.get("method") == method]
+        return evs
+
+    def spawns(self) -> list[dict]:
+        return [e for e in self.events() if e.get("event") == "spawn"]
+
+
+class TestAgyAudioConfig(unittest.TestCase):
+    def test_explicit_opt_in_defaults_and_auto_exclusion(self) -> None:
+        self.assertIn("agy", VALID_ASR_PROVIDERS)
+        self.assertNotIn("agy", ASR_AUTO_PRIORITY)
+        self.assertEqual(DEFAULT_ASR_MODELS["agy"], "gemini-helium")
+        self.assertEqual(DEFAULT_ASR_EFFORTS["agy"], "low")
+        # Stage 2 refiner default must remain gemini-4-hydrogen.
+        self.assertEqual(DEFAULT_REFINER_MODELS["agy"], "gemini-4-hydrogen")
+
+        cfg = Config(asr=AsrConfig(provider="auto"), refiner=RefinerConfig(provider="auto"))
+        creds = resolve_credentials(cfg, env={})
+        self.assertNotEqual(select_asr_provider(cfg, creds), "agy")
+
+        cfg_agy = Config(asr=AsrConfig(provider="agy"))
+        self.assertEqual(select_asr_provider(cfg_agy, creds), "agy")
+        self.assertEqual(cfg_agy.asr.effective_model("agy"), "gemini-helium")
+        self.assertEqual(cfg_agy.asr.effective_effort("agy"), "low")
+        self.assertEqual(resolve_asr_api("agy", "gemini-helium", "auto", ""), "agy-acp")
+        with self.assertRaises(ConfigError):
+            resolve_asr_api("agy", "gemini-helium", "chat-completions", "")
+        with self.assertRaises(ConfigError):
+            resolve_asr_api("agy", "gemini-helium", "audio-transcriptions", "")
+
+    def test_model_allowlist_and_claude_orchestrator_hard_reject(self) -> None:
+        for ok_model in ("", "   ", "gemini-helium", "gemini-4-hydrogen", "gemini-3.7-flash", "GEMINI-HELIUM-LOW"):
+            self.assertTrue(is_allowed_agy_audio_model(ok_model), ok_model)
+            _validate_config(Config(asr=AsrConfig(provider="agy", model=ok_model)))
+
+        for bad_model in (
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "gemini-claude-hybrid",
+            "opus-4",
+            "sonnet-4",
+            "orchestrator-neon",
+            "gemini-orchestrator",
+            "gpt-6.3-astra",
+            "qwen3-asr-flash",
+        ):
+            self.assertFalse(is_allowed_agy_audio_model(bad_model), bad_model)
+            with self.assertRaises(ConfigError, msg=bad_model):
+                _validate_config(Config(asr=AsrConfig(provider="agy", model=bad_model)))
+            with self.assertRaises(ConfigError, msg=bad_model):
+                AgyAudioProvider(Config(asr=AsrConfig(provider="agy", model=bad_model)), resolve_credentials(Config(), env={}))
+
+    def test_disallowed_fields_on_agy_asr(self) -> None:
+        creds = resolve_credentials(Config(), env={})
+        for bad_cfg in (
+            Config(asr=AsrConfig(provider="agy", base_url="https://example.com")),
+            Config(asr=AsrConfig(provider="agy", api_key_env="MY_KEY")),
+            Config(asr=AsrConfig(provider="agy", api="chat-completions")),
+            Config(asr=AsrConfig(provider="agy"), refiner=RefinerConfig(force_on_single_hop=True)),
+        ):
+            with self.assertRaises(ConfigError):
+                _validate_config(bad_cfg)
+            if bad_cfg.asr.api == "auto":
+                with self.assertRaises(ConfigError):
+                    AgyAudioProvider(bad_cfg, creds)
+
+    def test_load_config_toml_zero_new_keys_and_explain_pipeline_selection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-agy-cfg-") as td:
+            root = Path(td)
+            toml_path = root / "config.toml"
+            toml_path.write_text('[asr]\nprovider = "agy"\n', encoding="utf-8")
+            cfg, _ = load_config(config_path=toml_path, env={"AGENT_VOICE_INPUT_HOME": td})
+            self.assertEqual(cfg.asr.provider, "agy")
+            self.assertEqual(cfg.asr.effective_model("agy"), "gemini-helium")
+
+            harness = _FakeAgyHarness(root)
+            creds = resolve_credentials(cfg, env=harness.env)
+            st_ok = explain_pipeline_selection(cfg, creds, env=harness.env)
+            self.assertEqual(st_ok["asr"]["provider"], "agy")
+            self.assertEqual(st_ok["asr"]["api"], "agy-acp")
+            self.assertTrue(st_ok["asr"]["single_hop"])
+            self.assertTrue(st_ok["asr"]["ready"])
+            self.assertTrue(st_ok["refiner"]["bypassed"])
+            self.assertEqual(st_ok["refiner"]["provider"], "off")
+            self.assertIn("explicit asr.provider=agy", st_ok["asr"]["reason"])
+            self.assertIsNone(inspect_local_cli_refiner_unsafe_error(cfg, harness.env))
+
+            # Missing agy binary
+            env_missing = {"PATH": str(root / "empty-path")}
+            with patch("agent_voice_input.config.inspect_agy_bin", return_value=(None, "")):
+                st_miss = explain_pipeline_selection(cfg, creds, env=env_missing)
+            self.assertFalse(st_miss["asr"]["ready"])
+            self.assertIn("not found", st_miss["asr"]["reason"])
+
+            # Unsafe AGY_BIN (cross-platform mock matching Windows BatBadBut / unsafe entry)
+            env_unsafe = {"AGY_BIN": "relative/agy"}
+            with patch(
+                "agent_voice_input.config.inspect_agy_bin",
+                return_value=(None, "relative AGY_BIN path not allowed"),
+            ):
+                unsafe_hit = inspect_local_cli_refiner_unsafe_error(cfg, env_unsafe)
+                self.assertIsNotNone(unsafe_hit)
+                assert unsafe_hit is not None
+                self.assertEqual(unsafe_hit[0], "agy")
+                self.assertEqual(unsafe_hit[1], "AGY_BIN")
+                st_unsafe = explain_pipeline_selection(cfg, creds, env=env_unsafe)
+            self.assertFalse(st_unsafe["asr"]["ready"])
+            self.assertIn("AGY_BIN", st_unsafe["asr"]["reason"])
+
+
+class TestAgyAudioHud(unittest.TestCase):
+    def test_hud_upgrade_model_auth_and_single_hop_capsule(self) -> None:
+        self.assertEqual(
+            hud.format_asr_error_hud_text("agy CLI does not support ACP native audio; upgrade to agy >= 1.6.7", lang="zh"),
+            "✕ 需升级 agy CLI",
+        )
+        self.assertEqual(
+            hud.format_asr_error_hud_text("agy CLI does not support ACP native audio; upgrade to agy >= 1.6.7", lang="en"),
+            "✕ upgrade agy CLI",
+        )
+        for msg in (
+            "unknown agy audio model 'gemini-99'",
+            "unsupported agy audio model 'claude-opus-4-6'",
+            "agy default audio models ('gemini-helium', 'gemini-4-hydrogen') unavailable",
+        ):
+            self.assertEqual(hud.format_asr_error_hud_text(msg, lang="en"), "✕ ASR model unavailable")
+        self.assertEqual(
+            hud.format_asr_error_hud_text("agy authentication required (code=-32000; run 'agy login')", lang="en"),
+            "✕ ASR auth failed",
+        )
+        self.assertEqual(
+            hud.format_asr_error_hud_text("agy CLI not found in PATH", lang="en"),
+            "✕ CLI not found",
+        )
+        main_hud = hud.derive_main_hud(
+            visible_bg_stage="recognizing",
+            visible_bg_count=1,
+            single_hop_hud_text=hud.format_single_hop_hud_text("en"),
+        )
+        self.assertEqual(main_hud.state, "refining")
+        self.assertIn("Refining audio", main_hud.text)
+
+
+class TestAgyAudioPureHelpers(unittest.TestCase):
+    def test_prompt_audio_capability_strict_bool(self) -> None:
+        self.assertTrue(_agy_supports_prompt_audio({"agentCapabilities": {"promptCapabilities": {"audio": True}}}))
+        self.assertTrue(_agy_supports_prompt_audio({"agentCapabilities": {"prompt_capabilities": {"audio": True}}}))
+        for bad in (
+            {},
+            {"agentCapabilities": {}},
+            {"agentCapabilities": {"promptCapabilities": {}}},
+            {"agentCapabilities": {"promptCapabilities": {"audio": False}}},
+            {"agentCapabilities": {"promptCapabilities": {"audio": "true"}}},
+            {"agentCapabilities": {"promptCapabilities": {"audio": 1}}},
+        ):
+            self.assertFalse(_agy_supports_prompt_audio(bad), repr(bad))
+
+    def test_audio_model_matcher_policy(self) -> None:
+        # Implicit prefers gemini-helium, then gemini-4-hydrogen, never neon/claude/orchestrator.
+        self.assertEqual(
+            _agy_match_audio_model("gemini-helium", ["gemini-4-hydrogen", "gemini-helium"], model_explicit=False),
+            ("gemini-helium", None),
+        )
+        self.assertEqual(
+            _agy_match_audio_model("gemini-helium", ["gemini-4-carbon", "gemini-4-hydrogen"], model_explicit=False),
+            ("gemini-4-hydrogen", None),
+        )
+        with self.assertRaises(_AgyRpcError) as ctx:
+            _agy_match_audio_model("gemini-helium", ["gemini-4-neon", "claude-opus-4-6"], model_explicit=False)
+        self.assertEqual(ctx.exception.source, "config")
+
+        # Explicit gemini model exact & effort-suffix match.
+        self.assertEqual(
+            _agy_match_audio_model("gemini-3.7-flash", ["gemini-helium", "gemini-3.7-flash"], model_explicit=True),
+            ("gemini-3.7-flash", None),
+        )
+        self.assertEqual(
+            _agy_match_audio_model("gemini-helium-low", ["gemini-helium", "gemini-4-hydrogen"], model_explicit=True),
+            ("gemini-helium", "low"),
+        )
+        # Explicit unknown gemini model fails closed.
+        with self.assertRaises(_AgyRpcError) as ctx_unk:
+            _agy_match_audio_model("gemini-99-flash", ["gemini-helium"], model_explicit=True)
+        self.assertEqual(ctx_unk.exception.source, "config")
+
+        # Explicit Claude / Orchestrator / non-Gemini fails closed even if listed in available_models.
+        for bad in ("claude-opus-4-6", "claude-sonnet-4-6", "orchestrator-neon", "gpt-6.3-astra"):
+            with self.assertRaises(_AgyRpcError) as ctx_bad:
+                _agy_match_audio_model(bad, [bad, "gemini-helium"], model_explicit=True)
+            self.assertEqual(ctx_bad.exception.source, "config")
+
+    def test_audio_text_only_byte_guard(self) -> None:
+        vocab = '<vocabulary_hints read_only="true">\nKestrelDB\n</vocabulary_hints>'
+        big_hist = (
+            '<session_reference_log read_only="true">\n'
+            + ("[Speaker] " + ("hello world " * 40) + "\n\n") * 400
+            + "</session_reference_log>"
+        )
+        reminder = "<task_reminder>Transcribe cleanly.</task_reminder>"
+        leading, kept_vocab, kept_prior, trimmed, static_trimmed = _agy_fit_audio_text_blocks(
+            [vocab, big_hist],
+            [],
+            "git status: clean",
+            reminder,
+            max_bytes=12_000,
+        )
+        self.assertTrue(kept_vocab)
+        self.assertFalse(kept_prior)
+        self.assertTrue(trimmed)
+        self.assertTrue(static_trimmed)
+        self.assertLessEqual(len(leading.encode("utf-8")) + len(reminder.encode("utf-8")), 12_000)
+
+        with self.assertRaises(_AgyRpcError) as ctx_ovf:
+            _agy_fit_audio_text_blocks([], [], "", "x" * 200, max_bytes=100)
+        self.assertEqual(ctx_ovf.exception.source, "payload_too_large")
+
+    def test_clean_uploaded_audio_files_nofollow_and_failure_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-agy-clean-") as td:
+            iso_root = Path(td) / "iso1"
+            iso_app = iso_root / _AGY_ISO_APP_DIR_NAME
+            up_dir = iso_app / "brain" / "sess-1" / _AGY_AUDIO_UPLOADED_DIR_NAME
+            up_dir.mkdir(parents=True)
+            f_mp3 = up_dir / "a.mp3"
+            f_wav = up_dir / "b.wav"
+            f_mp3.write_bytes(b"mp3")
+            f_wav.write_bytes(b"wav")
+
+            self.assertTrue(_clean_uploaded_audio_files(iso_root, "sess-1"))
+            self.assertTrue(up_dir.is_dir())
+            self.assertFalse(f_mp3.exists())
+            self.assertFalse(f_wav.exists())
+
+            # Absent brain/<sid>/.user_uploaded is clean.
+            self.assertTrue(_clean_uploaded_audio_files(iso_root, "sess-absent"))
+
+            # Invalid sid or missing iso_root fails closed.
+            self.assertFalse(_clean_uploaded_audio_files(None, "sess-1"))
+            self.assertFalse(_clean_uploaded_audio_files(iso_root, "../escape"))
+
+            # Unexpected subdirectory inside .user_uploaded fails closed.
+            sub = up_dir / "nested"
+            sub.mkdir()
+            self.assertFalse(_clean_uploaded_audio_files(iso_root, "sess-1"))
+            sub.rmdir()
+
+            # Cross-platform reparse/symlink check on parent chain.
+            with patch.object(_os_compat, "is_reparse_link", return_value=True):
+                self.assertFalse(_clean_uploaded_audio_files(iso_root, "sess-1"))
+
+            # Cross-platform reparse/symlink check on entry inside .user_uploaded.
+            f_sym_sim = up_dir / "simlink.mp3"
+            f_sym_sim.write_bytes(b"x")
+            real_is_reparse = _os_compat.is_reparse_link
+            calls = [0]
+
+            def _reparse_on_child(st_obj: os.stat_result) -> bool:
+                calls[0] += 1
+                # First 5 lstat checks are iso_root, avi-iso, brain, sess-1, .user_uploaded (x2 for brain/sid/up)
+                # Return True specifically when checking a regular file entry.
+                import stat as _stat
+                if _stat.S_ISREG(st_obj.st_mode):
+                    return True
+                return real_is_reparse(st_obj)
+
+            with patch.object(_os_compat, "is_reparse_link", side_effect=_reparse_on_child):
+                self.assertFalse(_clean_uploaded_audio_files(iso_root, "sess-1"))
+            self.assertTrue(f_sym_sim.exists())
+            f_sym_sim.unlink()
+
+            # PermissionError on unlink fails closed while still deleting sibling regular files.
+            f_bad = up_dir / "a_locked.mp3"
+            f_good = up_dir / "b_ok.wav"
+            f_bad.write_bytes(b"locked")
+            f_good.write_bytes(b"ok")
+            real_unlink = _os_compat.safe_unlink_nofollow
+
+            def _fail_one(p: Path) -> bool:
+                if p.name == "a_locked.mp3":
+                    raise PermissionError("denied")
+                return real_unlink(p)
+
+            with patch.object(_os_compat, "safe_unlink_nofollow", side_effect=_fail_one):
+                self.assertFalse(_clean_uploaded_audio_files(iso_root, "sess-1"))
+            self.assertTrue(f_bad.exists())
+            self.assertFalse(f_good.exists())
+            f_bad.unlink()
+
+            # Extra real POSIX symlink verification (no skipTest on Windows).
+            if os.name == "posix":
+                outside = Path(td) / "outside_secret.txt"
+                outside.write_text("secret", encoding="utf-8")
+                link_file = up_dir / "evil.mp3"
+                os.symlink(outside, link_file)
+                self.assertFalse(_clean_uploaded_audio_files(iso_root, "sess-1"))
+                self.assertTrue(outside.exists())
+                link_file.unlink()
+
+
+class TestAgyAudioEndToEnd(unittest.TestCase):
+    def _make_provider(
+        self,
+        harness: _FakeAgyHarness,
+        *,
+        model: str = "",
+        effort: str = "",
+        max_retries: int = 2,
+        timeout_sec: float = 30.0,
+        fast: bool = False,
+        general_history: GeneralHistoryConfig | None = None,
+        clock_fn=None,
+    ) -> AgyAudioProvider:
+        cfg = Config(
+            asr=AsrConfig(
+                provider="agy",
+                model=model,
+                effort=effort,
+                max_retries=max_retries,
+                timeout_sec=timeout_sec,
+            ),
+            refiner=RefinerConfig(
+                fast=fast,
+                general_history=general_history or GeneralHistoryConfig(),
+            ),
+        )
+        creds = resolve_credentials(cfg, env=harness.env)
+        kwargs = {}
+        if clock_fn is not None:
+            kwargs["clock_fn"] = clock_fn
+        prov = create_asr_provider(
+            cfg,
+            creds,
+            env=harness.env,
+            runtime_dir=harness.runtime_dir,
+            **kwargs,
+        )
+        self.assertIsInstance(prov, AgyAudioProvider)
+        assert isinstance(prov, AgyAudioProvider)
+        return prov
+
+    def test_initialize_prompt_audio_capability_and_legacy_flags_fail_closed(self) -> None:
+        wav = _make_wav_bytes(0.3)
+        for bad_cap in (False, "__omit__", "true", 1):
+            with tempfile.TemporaryDirectory(prefix="avi-agy-cap-") as td:
+                harness = _FakeAgyHarness(Path(td), {"prompt_audio_cap": bad_cap})
+                prov = self._make_provider(harness, max_retries=2)
+                try:
+                    with self.assertRaises(AsrError) as ctx:
+                        prov.transcribe(wav)
+                    self.assertEqual(ctx.exception.retry_kind, "never")
+                    self.assertEqual(ctx.exception.retries_used, 0)
+                    self.assertIn("agy >= 1.6.7", str(ctx.exception))
+                    self.assertEqual(len(harness.rpc_events("session/prompt")), 0)
+                    self.assertEqual(len(harness.spawns()), 1)
+                finally:
+                    prov.close()
+
+        # Missing systemPrompt.append also fails closed with zero retries.
+        with tempfile.TemporaryDirectory(prefix="avi-agy-sys-") as td:
+            harness = _FakeAgyHarness(Path(td), {"supports_sys_append": False})
+            prov = self._make_provider(harness, max_retries=2)
+            try:
+                with self.assertRaises(AsrError) as ctx:
+                    prov.transcribe(wav)
+                self.assertEqual(ctx.exception.retry_kind, "never")
+                self.assertIn("systemPrompt.append", str(ctx.exception))
+                self.assertEqual(len(harness.rpc_events("session/prompt")), 0)
+            finally:
+                prov.close()
+
+        # Old agy rejecting --gemini-dir fails closed with upgrade hint.
+        with tempfile.TemporaryDirectory(prefix="avi-agy-old-") as td:
+            harness = _FakeAgyHarness(Path(td), {"unknown_iso_flag": True})
+            prov = self._make_provider(harness, max_retries=2)
+            try:
+                with self.assertRaises(AsrError) as ctx:
+                    prov.transcribe(wav)
+                self.assertEqual(ctx.exception.retry_kind, "never")
+                self.assertIn("1.6.7", str(ctx.exception))
+            finally:
+                prov.close()
+
+    def test_large_base64_audio_bypasses_text_guard_and_wav_vs_mp3_and_rechunk(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-agy-media-") as td:
+            harness = _FakeAgyHarness(Path(td), {"reply_text": "clean long audio"})
+            prov = self._make_provider(harness)
+            try:
+                # 1. With ffmpeg available -> max_chunk_sec is 610s; >=3s audio encodes to 32kbps MP3.
+                wav_5s = _make_wav_bytes(5.0)  # ~160 KB WAV -> >213 KB base64 if uncompressed
+                fake_mp3 = b"ID3" + (b"\x00" * 160_000)  # >213 KB base64 (> _AGY_MAX_PROMPT_BYTES!)
+                with (
+                    patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                    patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes", return_value=fake_mp3) as m_enc,
+                ):
+                    self.assertEqual(prov.max_chunk_sec, SINGLE_HOP_MAX_CHUNK_SEC)
+                    res = prov.transcribe(wav_5s)
+                self.assertEqual(res.text, "clean long audio")
+                self.assertEqual(res.model, "gemini-helium")
+                self.assertTrue(res.is_single_hop_refined)
+                self.assertFalse(res.used_fast)
+                m_enc.assert_called_once()
+                self.assertEqual(m_enc.call_args.kwargs.get("bitrate_kbps"), 32)
+                p_evs = harness.rpc_events("session/prompt")
+                self.assertEqual(len(p_evs), 1)
+                audio_item = [it for it in p_evs[0]["items"] if it["type"] == "audio"][0]
+                self.assertEqual(audio_item["mimeType"], "audio/mpeg")
+                self.assertGreater(audio_item["b64_len"], _AGY_MAX_PROMPT_BYTES)
+
+                # 2. Short <3s WAV bypasses MP3 compression (no always_compress) -> audio/wav.
+                wav_short = _make_wav_bytes(0.5)
+                with patch("agent_voice_input.asr_base.encode_wav_to_mp3_bytes") as m_no_enc:
+                    res_short = prov.transcribe(wav_short)
+                m_no_enc.assert_not_called()
+                self.assertEqual(res_short.text, "clean long audio")
+                p_evs = harness.rpc_events("session/prompt")
+                audio_item2 = [it for it in p_evs[-1]["items"] if it["type"] == "audio"][0]
+                self.assertEqual(audio_item2["mimeType"], "audio/wav")
+
+                # 3. Without ffmpeg -> max_chunk_sec is 180s.
+                with patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value=None):
+                    self.assertEqual(prov.max_chunk_sec, AGY_ASR_MAX_CHUNK_SEC)
+
+                # 4. >180s WAV with MP3 encode failure raises AsrRechunkRequiredError(180.0),
+                #    and _transcribe_wav_chunks re-splits serially in place!
+                wav_200s_stub = _make_wav_bytes(0.4)  # small real WAV, duration patched to 200s
+                with (
+                    patch("agent_voice_input.asr_providers._prepare_single_hop_audio", return_value=(wav_200s_stub, "wav")),
+                    patch("agent_voice_input.asr_providers._try_read_wav_duration_sec", return_value=200.0),
+                ):
+                    with self.assertRaises(AsrRechunkRequiredError) as ctx_rechunk:
+                        prov.transcribe(wav_200s_stub)
+                self.assertEqual(ctx_rechunk.exception.max_chunk_sec, AGY_ASR_MAX_CHUNK_SEC)
+
+                # Verify outer _transcribe_wav_chunks serial re-split works end-to-end on real 200s WAV!
+                wav_200s = _make_wav_bytes(200.0)
+                with (
+                    patch("agent_voice_input.audio_proc.resolve_ffmpeg_bin", return_value="/usr/bin/ffmpeg"),
+                    patch(
+                        "agent_voice_input.asr_base.encode_wav_to_mp3_bytes",
+                        return_value=None,
+                    ),
+                ):
+                    harness.set_cfg({"replies": ["part one", "part two"]})
+                    prov2 = self._make_provider(harness)
+                    try:
+                        harness.state_path.unlink(missing_ok=True)
+                        merged, n_chunks, _chunk_secs = _transcribe_wav_chunks(
+                            wav_200s,
+                            eff_asr=prov2,
+                            asr_ctx=AsrContext(),
+                            floor_dbfs=-50.0,
+                        )
+                        self.assertEqual(n_chunks, 2)
+                        self.assertEqual(merged.missed_chunks, 0)
+                        self.assertIn("part one", merged.text)
+                        self.assertIn("part two", merged.text)
+                    finally:
+                        prov2.close()
+
+                # 5. Dynamic single-hop timeout scales on >60s audio.
+                self.assertGreater(
+                    effective_single_hop_timeout_sec(60.0, _make_wav_bytes(0.1) + b"\x00" * (32000 * 300)),
+                    100.0,
+                )
+            finally:
+                prov.close()
+
+    def test_empty_end_turn_zero_retry_policy_zero_retry_tools_and_echo(self) -> None:
+        wav = _make_wav_bytes(0.3)
+        # 1. Clean end_turn empty string -> zero retries, returns AsrResult(text=""), cleans .user_uploaded.
+        with tempfile.TemporaryDirectory(prefix="avi-agy-empty-") as td:
+            harness = _FakeAgyHarness(Path(td), {"reply_text": ""})
+            prov = self._make_provider(harness, max_retries=2)
+            try:
+                res = prov.transcribe(wav, AsrContext(mode="agent", session_key="cli:s1"))
+                self.assertEqual(res.text, "")
+                self.assertEqual(res.retries, 0)
+                prompts_sent = harness.rpc_events("session/prompt")
+                self.assertEqual(len(prompts_sent), 1)
+                up_dir = Path(prompts_sent[0]["uploaded_dir"])
+                # Uncommitted empty session was closed & hot-cleaned (brain/<sid> removed).
+                self.assertFalse(up_dir.exists())
+                self.assertEqual(len(harness.rpc_events("session/close")), 1)
+            finally:
+                prov.close()
+
+        # Also verify per-turn .user_uploaded/ deletion on empty string when supports_close=False.
+        with tempfile.TemporaryDirectory(prefix="avi-agy-empty-noclose-") as td:
+            harness = _FakeAgyHarness(Path(td), {"reply_text": "", "supports_close": False})
+            prov = self._make_provider(harness, max_retries=2)
+            try:
+                res = prov.transcribe(wav, AsrContext(mode="agent", session_key="cli:s1"))
+                self.assertEqual(res.text, "")
+                self.assertEqual(res.retries, 0)
+                prompts_sent = harness.rpc_events("session/prompt")
+                self.assertEqual(len(prompts_sent), 1)
+                up_dir = Path(prompts_sent[0]["uploaded_dir"])
+                self.assertTrue(up_dir.is_dir())
+                self.assertEqual(list(up_dir.iterdir()), [])
+            finally:
+                prov.close()
+
+        # 2. Policy refusal & safety filter -> zero retries, worker discarded.
+        for cfg_flag in ({"stop_reason": "refusal"}, {"safety_filter": True}):
+            with tempfile.TemporaryDirectory(prefix="avi-agy-pol-") as td:
+                harness = _FakeAgyHarness(Path(td), cfg_flag)
+                prov = self._make_provider(harness, max_retries=2)
+                try:
+                    with self.assertRaises(AsrError) as ctx:
+                        prov.transcribe(wav)
+                    self.assertEqual(ctx.exception.retry_kind, "never")
+                    self.assertEqual(ctx.exception.retries_used, 0)
+                    self.assertEqual(len(harness.rpc_events("session/prompt")), 1)
+                    self.assertIsNone(prov._engine._worker)
+                finally:
+                    prov.close()
+
+        # 3. Tool calls & permission requests -> fail-closed kills worker with zero retries.
+        for cfg_flag in (
+            {"emit_tool_call": True},
+            {"emit_tool_call_update": True},
+            {"emit_permission_request": True},
+        ):
+            with tempfile.TemporaryDirectory(prefix="avi-agy-tool-") as td:
+                harness = _FakeAgyHarness(Path(td), cfg_flag)
+                prov = self._make_provider(harness, max_retries=2)
+                try:
+                    with self.assertRaises(AsrError) as ctx:
+                        prov.transcribe(wav)
+                    self.assertEqual(ctx.exception.retry_kind, "never")
+                    self.assertEqual(ctx.exception.retries_used, 0)
+                    self.assertIsNone(prov._engine._worker)
+                finally:
+                    prov.close()
+
+        # 4. Protocol block echo -> non-retryable error & retires session.
+        with tempfile.TemporaryDirectory(prefix="avi-agy-echo-") as td:
+            harness = _FakeAgyHarness(
+                Path(td),
+                {"reply_text": '<session_reference_log read_only="true">leaked</session_reference_log>'},
+            )
+            prov = self._make_provider(harness, max_retries=2)
+            try:
+                with self.assertRaises(AsrError) as ctx:
+                    prov.transcribe(wav, AsrContext(mode="agent", session_key="cli:s1", hotwords=("KestrelDB",)))
+                self.assertEqual(ctx.exception.retry_kind, "never")
+                self.assertEqual(len(harness.rpc_events("session/close")), 1)
+            finally:
+                prov.close()
+
+        # 5. Auth error (-32000) -> zero retries; transient error retries once and cleans .user_uploaded on failure too.
+        with tempfile.TemporaryDirectory(prefix="avi-agy-retry-") as td:
+            harness = _FakeAgyHarness(Path(td), {"transient_error_once": True, "reply_text": "ok after retry"})
+            prov = self._make_provider(harness, max_retries=2)
+            try:
+                res = prov.transcribe(wav, AsrContext(mode="agent", session_key="cli:s1"))
+                self.assertEqual(res.text, "ok after retry")
+                self.assertEqual(res.retries, 1)
+                p_evs = harness.rpc_events("session/prompt")
+                self.assertEqual(len(p_evs), 2)
+                for ev in p_evs:
+                    up = Path(ev["uploaded_dir"])
+                    if up.exists():
+                        self.assertEqual(list(up.iterdir()), [])
+            finally:
+                prov.close()
+
+    def test_branch_a_bounded_reuse_8_turns_ttl_cumulative_and_cleanup_failure_retire(self) -> None:
+        wav = _make_wav_bytes(0.3)
+        now = [1000.0]
+
+        def _clock() -> float:
+            return now[0]
+
+        # 1. Bounded reuse: turns 1..8 reuse same sid; turn 8 rotates + hot-cleans; turn 9 opens new sid.
+        #    Every turn immediately deletes files in .user_uploaded/ while preserving .user_uploaded/.
+        with tempfile.TemporaryDirectory(prefix="avi-agy-branch-a-") as td:
+            harness = _FakeAgyHarness(Path(td))
+            prov = self._make_provider(harness, clock_fn=_clock)
+            prov._engine.wall_clock_fn = _clock
+            try:
+                ctx = AsrContext(mode="agent", session_key="cli:bound1")
+                for turn in range(1, _AGY_AUDIO_MAX_TURNS + 2):
+                    now[0] += 10.0
+                    res = prov.transcribe(wav, ctx)
+                    self.assertEqual(res.text, f"audio-reply-{turn}")
+                    p_ev = harness.rpc_events("session/prompt")[-1]
+                    up_dir = Path(p_ev["uploaded_dir"])
+                    if turn < _AGY_AUDIO_MAX_TURNS:
+                        # Same session still alive; .user_uploaded/ directory kept empty!
+                        self.assertTrue(up_dir.is_dir())
+                        self.assertEqual(list(up_dir.iterdir()), [])
+                    elif turn == _AGY_AUDIO_MAX_TURNS:
+                        # Turn 8 rotated & hot-cleaned session brain/<sid> immediately!
+                        self.assertFalse(up_dir.exists())
+
+                new_evs = harness.rpc_events("session/new")
+                close_evs = harness.rpc_events("session/close")
+                p_evs = harness.rpc_events("session/prompt")
+                self.assertEqual(len(new_evs), 2)
+                self.assertEqual(len(close_evs), 1)
+                self.assertEqual(close_evs[0]["sid"], new_evs[0]["sid"])
+                # Turns 1..8 all used sess-1; turn 9 used sess-2.
+                self.assertEqual(len({e["sid"] for e in p_evs[:_AGY_AUDIO_MAX_TURNS]}), 1)
+                self.assertNotEqual(p_evs[_AGY_AUDIO_MAX_TURNS]["sid"], p_evs[0]["sid"])
+                # All on 1 single warm worker!
+                self.assertEqual(len(harness.spawns()), 1)
+
+                # 2. Idle TTL (>600s) triggers rotation + hot-clean of sess-2 -> sess-3.
+                now[0] += _AGY_AUDIO_SESSION_IDLE_TTL_SEC + 5.0
+                res_ttl = prov.transcribe(wav, ctx)
+                self.assertTrue(res_ttl.text.startswith("audio-reply-"))
+                self.assertEqual(len(harness.rpc_events("session/new")), 3)
+                self.assertEqual(len(harness.rpc_events("session/close")), 2)
+
+                # 3. Cumulative audio >= 600s triggers rotation + hot-clean after completing turn.
+                with (
+                    patch("agent_voice_input.asr_providers._prepare_single_hop_audio", return_value=(b"mp3", "mp3")),
+                    patch("agent_voice_input.asr_providers._try_read_wav_duration_sec", return_value=310.0),
+                ):
+                    prov.transcribe(wav, ctx)  # cum=310s (still sess-3)
+                    self.assertEqual(len(harness.rpc_events("session/close")), 2)
+                    prov.transcribe(wav, ctx)  # cum=620s >= 600s -> completes on sess-3, then closes!
+                    self.assertEqual(len(harness.rpc_events("session/close")), 3)
+                # Next turn opens sess-4.
+                prov.transcribe(wav, ctx)
+                self.assertEqual(len(harness.rpc_events("session/new")), 4)
+
+                # 4. Cleanup failure (unexpected subdir in .user_uploaded/) immediately retires session & worker!
+                spawns_before = len(harness.spawns())
+                next_p_idx = len(harness.rpc_events("session/prompt")) + 1
+                harness.set_cfg({"write_extra_uploaded_subdir": next_p_idx})
+                res_fail_clean = prov.transcribe(wav, ctx)
+                self.assertTrue(res_fail_clean.text.startswith("audio-reply-"))
+                # Worker was immediately discarded & cold-cleaned!
+                self.assertIsNone(prov._engine._worker)
+                # Next turn spawns a brand-new worker and fresh session.
+                harness.set_cfg({})
+                prov.transcribe(wav, ctx)
+                self.assertEqual(len(harness.spawns()), spawns_before + 1)
+
+                # 5. Cleanup PermissionError during safe_unlink_nofollow also retires worker immediately.
+                spawns_before2 = len(harness.spawns())
+                real_unlink = _os_compat.safe_unlink_nofollow
+
+                def _perm_err_on_uploaded(p: Path) -> bool:
+                    if p.parent.name == _AGY_AUDIO_UPLOADED_DIR_NAME:
+                        raise PermissionError("locked file")
+                    return real_unlink(p)
+
+                with patch.object(_os_compat, "safe_unlink_nofollow", side_effect=_perm_err_on_uploaded):
+                    prov.transcribe(wav, ctx)
+                self.assertIsNone(prov._engine._worker)
+                prov.transcribe(wav, ctx)
+                self.assertEqual(len(harness.spawns()), spawns_before2 + 1)
+            finally:
+                iso_root = prov._engine._get_iso_root()
+                prov.close()
+                if iso_root is not None:
+                    self.assertFalse(iso_root.exists())
+
+    def test_secret_output_eviction_drop_thread_general_history_and_lifecycle(self) -> None:
+        wav = _make_wav_bytes(0.3)
+        with tempfile.TemporaryDirectory(prefix="avi-agy-sec-") as td:
+            # 1. Secret output evicts & closes :audio slot immediately.
+            harness = _FakeAgyHarness(Path(td), {"reply_text": "use token sk-ant-api03-SECRETTOKEN1234567890"})
+            prov = self._make_provider(harness, fast=True)
+            try:
+                ctx_gen = AsrContext(
+                    mode="general",
+                    general_history=("[01-01 10:00 Notes] prior note",),
+                    general_history_eviction_epoch=1,
+                )
+                res_sec = prov.transcribe(wav, ctx_gen)
+                self.assertIn("sk-ant-api03", res_sec.text)
+                self.assertFalse(res_sec.used_fast)
+                self.assertEqual(len(harness.rpc_events("session/close")), 1)
+
+                # 2. General history global reuse + eviction_epoch cold rebuild + isolate_session stateless.
+                harness.set_cfg({"reply_text": "normal general reply"})
+                prov.transcribe(wav, ctx_gen)  # cold sess-2
+                prov.transcribe(wav, ctx_gen)  # warm reuse sess-2
+                self.assertEqual(len(harness.rpc_events("session/new")), 2)
+
+                ctx_gen_evicted = AsrContext(
+                    mode="general",
+                    general_history=("[01-01 10:05 Notes] newer note",),
+                    general_history_eviction_epoch=2,
+                )
+                prov.transcribe(wav, ctx_gen_evicted)  # eviction_epoch changed -> cold sess-3 + close sess-2
+                self.assertEqual(len(harness.rpc_events("session/new")), 3)
+                self.assertEqual(len(harness.rpc_events("session/close")), 2)
+
+                # Explicit drop_audio_thread evicts & closes sess-3.
+                self.assertTrue(prov.drop_audio_thread(ctx_gen_evicted))
+                self.assertEqual(len(harness.rpc_events("session/close")), 3)
+
+                # isolate_session=True stays stateless and closes immediately.
+                prov.transcribe(wav, AsrContext(mode="general", isolate_session=True))
+                self.assertEqual(len(harness.rpc_events("session/new")), 4)
+                self.assertEqual(len(harness.rpc_events("session/close")), 4)
+
+                # Secret output when session/close fails -> discards worker immediately.
+                harness.set_cfg({"reply_text": "sk-proj-SECRETVALUE1234567890", "close_error": True})
+                prov.transcribe(wav, ctx_gen_evicted)
+                self.assertIsNone(prov._engine._worker)
+
+                # prepare_session & evict_connections lifecycle passthrough.
+                harness.set_cfg({"reply_text": "after evict"})
+                prov.transcribe(wav, AsrContext(mode="agent", session_key="cli:x"))
+                self.assertEqual(prov.evict_connections(), 1)
+                self.assertEqual(prov.evict_connections(), 0)
+            finally:
+                prov.close()
+
+
+class _FakePlatform:
+    def __init__(self, win: ForegroundWindow) -> None:
+        self._win = win
+        self.pasted: list[str] = []
+
+    def get_foreground_window(self) -> ForegroundWindow:
+        return self._win
+
+    def paste_text(self, text: str, **kwargs) -> PasteOutcome:
+        self.pasted.append(text)
+        return PasteOutcome(pasted=True, status="pasted", clipboard_written=False)
+
+    def show_hud(self, *args, **kwargs) -> None:
+        pass
+
+    def hide_hud(self) -> None:
+        pass
+
+    def close(self, deadline=None) -> None:
+        pass
+
+
+class TestAgyAudioPipelineAndCli(unittest.TestCase):
+    def test_daemon_and_pipeline_single_hop_bypass_general_history_and_transcribe_reject(self) -> None:
+        wav = _make_wav_bytes(0.4)
+        with tempfile.TemporaryDirectory(prefix="avi-agy-pipe-") as td:
+            root = Path(td)
+            harness = _FakeAgyHarness(root, {"reply_text": "refined by agy audio"})
+            cfg = Config(
+                asr=AsrConfig(provider="agy"),
+                refiner=RefinerConfig(provider="auto", fast=True),
+            )
+            creds = resolve_credentials(cfg, env=harness.env)
+            asr_prov = create_asr_provider(cfg, creds, env=harness.env, runtime_dir=harness.runtime_dir)
+            self.assertIsInstance(asr_prov, AgyAudioProvider)
+            try:
+                # 1. VoiceInputDaemon bypasses Stage 2 to NoopRefiner, marks key ready, shares ("agy", "", "") identity.
+                win = ForegroundWindow(process="Notes", title="Scratch", hwnd=42, bundle_id="com.apple.Notes")
+                plat = _FakePlatform(win)
+                with patch("agent_voice_input.daemon.create_asr_provider", return_value=asr_prov):
+                    d = VoiceInputDaemon(cfg, platform=plat, env=harness.env, runtime_dir=harness.runtime_dir)
+                try:
+                    self.assertIsInstance(d.refiner, NoopRefiner)
+                    self.assertEqual(d._compute_recent_receiver_identity_locked(), ("agy", "", ""))
+                    self.assertTrue(d._compute_asr_key_ready())
+                finally:
+                    d.close()
+
+                # Re-create provider since daemon.close() closed it.
+                asr_prov = create_asr_provider(cfg, creds, env=harness.env, runtime_dir=harness.runtime_dir)
+
+                # 2. run_pipeline_once with NoopRefiner skips Stage 2 & inline hotwords and preserves used_fast=False.
+                res = run_pipeline_once(
+                    wav,
+                    cfg=cfg,
+                    asr_provider=asr_prov,
+                    refiner=NoopRefiner(),
+                    origin_window=win,
+                    env=harness.env,
+                    creds=creds,
+                    dry_run=True,
+                )
+                self.assertTrue(res.ok)
+                self.assertEqual(res.final_text, "refined by agy audio")
+                self.assertIsNotNone(res.asr)
+                assert res.asr is not None
+                self.assertEqual(res.asr.provider, "agy")
+                self.assertFalse(res.asr.used_fast)
+                self.assertIsNotNone(res.refined)
+                assert res.refined is not None
+                self.assertEqual(res.refined.provider, "off")
+                self.assertEqual(res.refined.used_fallback, "single_hop_passthrough")
+                self.assertFalse(res.refined.used_fast)
+                self.assertIsNone(res.inline_hotwords_apply)
+            finally:
+                asr_prov.close()
+
+            # 3. transcribe API rejects single-hop asr.provider = "agy" with unsupported_asr_mode.
+            res_tr = transcribe_audio(
+                wav,
+                "wav",
+                env=harness.env,
+                asr={"provider": "agy", "model": "gemini-helium"},
+            )
+            self.assertFalse(res_tr["ok"])
+            self.assertEqual(res_tr["error_code"], "unsupported_asr_mode")
+
+    def test_cli_doctor_ping_setup_and_unready_warnings(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="avi-agy-cli-") as td:
+            root = Path(td)
+            harness = _FakeAgyHarness(root)
+            cfg = Config(asr=AsrConfig(provider="agy"), refiner=RefinerConfig(fast=True))
+            creds = resolve_credentials(cfg, env=harness.env)
+
+            # 1. doctor --ping: zero-inference audio probe (fast=False, zero session/prompt, destroys ephemeral iso dir).
+            st_ok = explain_pipeline_selection(cfg, creds, env=harness.env)
+            iso_parent = harness.runtime_dir / "agy-refiner" / "iso"
+            ping_status, _ping_ms, ping_detail = cli_ping._probe_stage_ping(
+                stage="asr",
+                provider="agy",
+                cfg=cfg,
+                creds=creds,
+                env=harness.env,
+                base_url="",
+                transport=None,
+                cache={},
+                timeout_sec=15.0,
+                target_model=cfg.asr.effective_model("agy"),
+                allow_inference=True,
+            )
+            self.assertEqual(ping_status, "OK", ping_detail)
+            self.assertIn("gemini-helium", ping_detail)
+            self.assertEqual(len(harness.rpc_events("session/prompt")), 0)
+            self.assertEqual(len(harness.rpc_events("session/new")), 1)
+            self.assertEqual(len(harness.rpc_events("session/close")), 1)
+            if iso_parent.exists():
+                leftover_dirs = [p for p in iso_parent.iterdir() if p.is_dir()]
+                self.assertEqual(leftover_dirs, [])
+
+            # Ping failure when promptCapabilities.audio=False.
+            harness.set_cfg({"prompt_audio_cap": False})
+            fail_status, _fail_ms, fail_detail = cli_ping._probe_stage_ping(
+                stage="asr",
+                provider="agy",
+                cfg=cfg,
+                creds=creds,
+                env=harness.env,
+                base_url="",
+                transport=None,
+                cache={},
+                timeout_sec=15.0,
+                target_model=cfg.asr.effective_model("agy"),
+                allow_inference=False,
+            )
+            self.assertEqual(fail_status, "FAIL")
+            self.assertIn("1.6.7", fail_detail)
+
+            # Ping failure on unsupported model (Claude).
+            harness.set_cfg({})
+            cfg_bad_mod = Config(asr=AsrConfig(provider="agy", model="claude-opus-4-6"))
+            bad_status, _bad_ms, bad_detail = cli_ping._probe_stage_ping(
+                stage="asr",
+                provider="agy",
+                cfg=cfg_bad_mod,
+                creds=creds,
+                env=harness.env,
+                base_url="",
+                transport=None,
+                cache={},
+                timeout_sec=15.0,
+                target_model="claude-opus-4-6",
+            )
+            self.assertEqual(bad_status, "FAIL")
+            self.assertIn("unsupported agy audio model", bad_detail)
+
+            # 2. doctor & doctor --ping JSON checks (hermetic, skipping host shim/ffmpeg checks).
+            doc_home = root / "doc-home"
+            doc_env = {**harness.env, "AGENT_VOICE_INPUT_HOME": str(doc_home)}
+            doc_buf = io.StringIO()
+            with (
+                patch("sys.stdout", doc_buf),
+                patch.object(cli_doctor, "_doctor_check_platform", lambda _st: None),
+                patch.object(cli_doctor, "_doctor_check_env_and_ffmpeg", lambda st: setattr(st, "ffmpeg_ok", True)),
+            ):
+                rc_doc = cli_doctor._cmd_doctor(cfg, doc_env, as_json=True, ping=True)
+            self.assertEqual(rc_doc, 0, doc_buf.getvalue())
+            doc_data = json.loads(doc_buf.getvalue())
+            self.assertTrue(doc_data["ok"])
+            self.assertEqual(doc_data["pipeline"]["asr"]["provider"], "agy")
+            self.assertTrue(doc_data["pipeline"]["asr"]["ready"])
+            self.assertTrue(doc_data["pipeline"]["refiner"]["bypassed"])
+            self.assertEqual(doc_data["ping"]["asr"]["status"], "OK")
+
+            # Missing agy in doctor
+            doc_buf_miss = io.StringIO()
+            with (
+                patch("sys.stdout", doc_buf_miss),
+                patch.object(cli_doctor, "_doctor_check_platform", lambda _st: None),
+                patch.object(cli_doctor, "_doctor_check_env_and_ffmpeg", lambda st: setattr(st, "ffmpeg_ok", True)),
+                patch("agent_voice_input.config.inspect_agy_bin", return_value=(None, "")),
+            ):
+                rc_miss = cli_doctor._cmd_doctor(cfg, doc_env, as_json=True, ping=False)
+            self.assertNotEqual(rc_miss, 0)
+            doc_miss = json.loads(doc_buf_miss.getvalue())
+            self.assertFalse(doc_miss["ok"])
+            self.assertFalse(doc_miss["asr"]["ready"])
+            self.assertFalse(doc_miss["pipeline"]["asr"]["ready"])
+
+            # Unsafe AGY_BIN in doctor
+            doc_buf_unsafe = io.StringIO()
+            unsafe_env = {**doc_env, "AGY_BIN": "rel/agy"}
+            with (
+                patch("sys.stdout", doc_buf_unsafe),
+                patch.object(cli_doctor, "_doctor_check_platform", lambda _st: None),
+                patch.object(cli_doctor, "_doctor_check_env_and_ffmpeg", lambda st: setattr(st, "ffmpeg_ok", True)),
+                patch(
+                    "agent_voice_input.config.inspect_agy_bin",
+                    return_value=(None, "relative AGY_BIN path not allowed"),
+                ),
+            ):
+                rc_unsafe = cli_doctor._cmd_doctor(cfg, unsafe_env, as_json=True, ping=False)
+            self.assertNotEqual(rc_unsafe, 0)
+            doc_unsafe = json.loads(doc_buf_unsafe.getvalue())
+            self.assertFalse(doc_unsafe["ok"])
+            self.assertFalse(doc_unsafe["pipeline"]["asr"]["ready"])
+            self.assertIn("AGY_BIN", doc_unsafe["pipeline"]["asr"]["reason"])
+
+            self.assertIn(
+                "agy login",
+                cli_doctor._ping_failure_fix_hint(
+                    "authentication required", provider="agy", env=harness.env, cfg=cfg, stage="asr"
+                )
+                or "",
+            )
+            self.assertIn(
+                "1.6.7",
+                cli_doctor._ping_failure_fix_hint(
+                    "upgrade to agy >= 1.6.7", provider="agy", env=harness.env, cfg=cfg, stage="asr"
+                )
+                or "",
+            )
+            self.assertIn(
+                "[asr].model",
+                cli_doctor._ping_failure_fix_hint(
+                    "unknown agy audio model", provider="agy", env=harness.env, cfg=cfg, stage="asr"
+                )
+                or "",
+            )
+
+            # 3. cli_common pipeline formatting & cli_run unready warning.
+            with patch("agent_voice_input.config.inspect_agy_bin", return_value=(None, "")):
+                st_miss = explain_pipeline_selection(cfg, creds, env={})
+            rows = cli_common._format_pipeline_rows(
+                {
+                    "asr": {
+                        "provider": "agy",
+                        "model": "gemini-helium",
+                        "ready": True,
+                        "single_hop": True,
+                        "reason": "local agy CLI found",
+                    },
+                    "refiner": {"provider": "off", "bypassed": True, "ready": True, "reason": "skipped"},
+                }
+            )
+            self.assertTrue(any("agy" in r and "gemini-helium" in r for r in rows))
+            self.assertTrue(any("bypassed" in r and "single-hop" in r for r in rows))
+            warn_txt = cli_run._format_start_unready_asr_warning(cfg, {}, st_miss)
+            self.assertIn("agy", warn_txt)
+
+            # 4. cli_setup: init --asr agy & default unready onboarding tip.
+            home_init = root / "init-home"
+            env_init = {**harness.env, "AGENT_VOICE_INPUT_HOME": str(home_init)}
+            out_buf = io.StringIO()
+            with patch.dict(os.environ, env_init, clear=True), patch("sys.stdout", out_buf):
+                rc = cli.main(["init", "--asr", "agy", "--no-setup-hotkey"])
+            self.assertEqual(rc, 0)
+            init_out = out_buf.getvalue()
+            self.assertIn("agy", init_out)
+            self.assertIn('provider = "agy"', (home_init / "config.toml").read_text(encoding="utf-8"))
+
+            # Default unready init with agy on PATH mentions zero-API-key `init --asr agy` without duplicating tip phrase.
+            home_def = root / "init-default"
+            empty_path = root / "empty-path"
+            empty_path.mkdir(exist_ok=True)
+            env_def = {**harness.env, "AGENT_VOICE_INPUT_HOME": str(home_def), "PATH": str(empty_path)}
+            out_def = io.StringIO()
+            with (
+                patch.dict(os.environ, env_def, clear=True),
+                patch("sys.stdout", out_def),
+                patch("agent_voice_input.refiner_codex_cli.resolve_codex_cli_status", return_value=None),
+            ):
+                rc_def = cli.main(["init", "--no-setup-hotkey"])
+            self.assertEqual(rc_def, 0)
+            txt_def = out_def.getvalue()
+            self.assertEqual(txt_def.count("local 'agy' CLI detected"), 1, txt_def)
+            self.assertIn('[asr] provider = "agy"', txt_def)
+
+
+if __name__ == "__main__":
+    unittest.main()

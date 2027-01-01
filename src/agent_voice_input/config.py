@@ -100,6 +100,7 @@ _EXTRA_INSTR_BULLET_RE = re.compile(r"^(?:[-*•]\s+)+")
 VALID_ASR_PROVIDERS = frozenset(
     {
         "auto",
+        "agy",
         "codex-cli",
         "dashscope",
         "doubao",
@@ -191,6 +192,7 @@ REFINER_AUTO_PRIORITY: tuple[str, ...] = (
 )
 
 DEFAULT_ASR_MODELS: dict[str, str] = {
+    "agy": "gemini-helium",
     "codex-cli": "gpt-6.3-astra",
     "dashscope": "qwen3-asr-flash",
     "doubao": "bigmodel",
@@ -218,8 +220,24 @@ DEFAULT_REFINER_MODELS: dict[str, str] = {
 }
 
 DEFAULT_ASR_EFFORTS: dict[str, str] = {
+    "agy": "low",
     "codex-cli": "low",
 }
+
+_AGY_AUDIO_FORBIDDEN_MODEL_TOKENS: frozenset[str] = frozenset(
+    {"claude", "opus", "sonnet", "orchestrator"}
+)
+_AGY_AUDIO_MODEL_WORD_RE = re.compile(r"[a-z]+")
+
+
+def is_allowed_agy_audio_model(model: str) -> bool:
+    """Return True iff an explicit ``asr.model`` for ``agy`` is an allowed Gemini model."""
+    low = (model or "").strip().lower()
+    if not low:
+        return True
+    if any(tok in _AGY_AUDIO_FORBIDDEN_MODEL_TOKENS for tok in _AGY_AUDIO_MODEL_WORD_RE.findall(low)):
+        return False
+    return low.startswith("gemini-")
 
 # Single source of truth for `asr.provider = "codex-cli"` ChatGPT subscription quota estimates
 # (2026-12 benchmark baseline: reused thread cache, mean 18s utterance; ~4.4x higher without reuse).
@@ -2524,6 +2542,14 @@ def resolve_asr_api(
         )
     eff_model = model.strip() or DEFAULT_ASR_MODELS.get(prov, "")
 
+    if prov == "agy":
+        if req_api != "auto":
+            raise ConfigError(
+                f"asr.api={req_api!r} is incompatible with provider 'agy' "
+                "(uses local 'agy acp' protocol; keep asr.api='auto')"
+            )
+        return "agy-acp"
+
     if prov == "codex-cli":
         if req_api != "auto":
             raise ConfigError(
@@ -2848,6 +2874,29 @@ def _validate_asr_config(cfg: Config, *, env: Mapping[str, str] | None = None) -
         raise ConfigError(
             "asr.base_url must not target chatgpt.com/backend-api/* (unsupported private endpoint)"
         )
+    if cfg.asr.provider == "agy":
+        if cfg.asr.base_url.strip():
+            raise ConfigError(
+                "asr.base_url is not allowed when asr.provider is 'agy' "
+                "(uses local 'agy acp' stdio JSON-RPC; "
+                "use asr.provider = 'gemini' or 'openai-compatible' for custom endpoints)"
+            )
+        if cfg.asr.api_key_env.strip():
+            raise ConfigError(
+                "asr.api_key_env is not allowed when asr.provider is 'agy' "
+                "(uses local Antigravity CLI login; "
+                "use asr.provider = 'gemini' for API key billing)"
+            )
+        if cfg.refiner.force_on_single_hop:
+            raise ConfigError(
+                "refiner.force_on_single_hop=true is incompatible with asr.provider='agy' "
+                "(agy is a single-hop native audio provider and does not support a separate Stage 2 pass)"
+            )
+        if not is_allowed_agy_audio_model(cfg.asr.model):
+            raise ConfigError(
+                f"unsupported agy audio model {cfg.asr.model.strip()!r} "
+                "(only Gemini models are allowed; Claude and Orchestrator models are rejected)"
+            )
     if cfg.asr.provider == "codex-cli":
         if cfg.asr.base_url.strip():
             raise ConfigError(
@@ -3673,6 +3722,14 @@ def inspect_local_cli_refiner_unsafe_error(
     else:
         prov = raw_prov
     extra_secrets = creds.all_secret_values() if creds is not None else ()
+    if cfg.asr.canonical_provider() == "agy":
+        _, asr_agy_err = inspect_agy_bin(env)
+        if asr_agy_err:
+            return (
+                "agy",
+                "AGY_BIN",
+                redact_secrets(asr_agy_err, env, cfg=cfg, extra_secrets=extra_secrets),
+            )
     if cfg.asr.canonical_provider() == "codex-cli":
         _, asr_codex_err = inspect_codex_bin(env)
         if asr_codex_err:
@@ -3939,15 +3996,30 @@ def explain_pipeline_selection(
     eff_asr_model = cfg.asr.effective_model(eff_asr)
     eff_asr_url = cfg.asr.effective_base_url(eff_asr)
     eff_asr_api = resolve_asr_api(eff_asr, eff_asr_model, cfg.asr.api, cfg.asr.base_url)
-    asr_is_single_hop = eff_asr_api in ("gemini-native", "codex-app-server") or (
+    asr_is_single_hop = eff_asr_api in ("gemini-native", "codex-app-server", "agy-acp") or (
         eff_asr_api == "chat-completions"
         and (eff_asr != "dashscope" or is_dashscope_omni_chat_model(eff_asr_model, cfg.asr.base_url))
     )
     asr_codex_state = ""
     asr_codex_bin = ""
+    asr_agy_bin = ""
     asr_unsafe_cli_var = ""
     asr_unsafe_cli_err = ""
-    if eff_asr == "codex-cli":
+    if eff_asr == "agy":
+        found_asr_agy_bin, raw_asr_agy_err = inspect_agy_bin(env)
+        if raw_asr_agy_err:
+            asr_ready = False
+            asr_unsafe_cli_var = "AGY_BIN"
+            asr_unsafe_cli_err = redact_secrets(
+                raw_asr_agy_err, env, cfg=cfg, extra_secrets=eff_extra_secrets
+            )
+        else:
+            asr_agy_bin = redact_secrets(
+                found_asr_agy_bin or "", env, cfg=cfg, extra_secrets=eff_extra_secrets
+            )
+            asr_ready = bool(found_asr_agy_bin)
+        asr_cred_src = asr_agy_bin
+    elif eff_asr == "codex-cli":
         found_asr_codex_bin, raw_asr_codex_err = inspect_codex_bin(env)
         if codex_cli_status is not None:
             asr_codex_state = str(codex_cli_status.get("state") or "").strip().lower()
@@ -3989,7 +4061,14 @@ def explain_pipeline_selection(
         if raw_asr_prov == "auto" and explicit_asr_hint is None
         else None
     )
-    if eff_asr == "codex-cli":
+    if eff_asr == "agy":
+        if asr_ready:
+            asr_reason = f"explicit asr.provider=agy ({asr_cred_src})"
+        elif asr_unsafe_cli_err:
+            asr_reason = f"explicit asr.provider=agy ({asr_unsafe_cli_var}: {asr_unsafe_cli_err})"
+        else:
+            asr_reason = "explicit asr.provider=agy (agy CLI not found)"
+    elif eff_asr == "codex-cli":
         if raw_asr_prov != "auto":
             if asr_codex_state in ("chatgpt", "unprobed") and asr_ready:
                 asr_reason = f"explicit asr.provider=codex-cli ({asr_cred_src})"
@@ -4231,7 +4310,13 @@ def explain_pipeline_selection(
         "reason": asr_reason,
         "alternatives": asr_alternatives,
     }
-    if eff_asr == "codex-cli":
+    if eff_asr == "agy":
+        if asr_agy_bin:
+            asr_dict["agy_bin"] = asr_agy_bin
+        if asr_unsafe_cli_err:
+            asr_dict["unsafe_cli_var"] = asr_unsafe_cli_var
+            asr_dict["unsafe_cli_error"] = asr_unsafe_cli_err
+    elif eff_asr == "codex-cli":
         asr_dict["codex_cli_state"] = asr_codex_state
         if asr_codex_bin:
             asr_dict["codex_cli_bin"] = asr_codex_bin
