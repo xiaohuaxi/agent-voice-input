@@ -1711,6 +1711,8 @@ class VoiceInputDaemon:
             if (
                 self._stop_evt.is_set()
                 or self.resolved_refiner_provider != "chatgpt"
+                or isinstance(self.refiner, NoopRefiner)
+                or self._is_local_cli_single_hop_asr()
                 or self.state != "idle"
                 or self._recording_active
                 or self._stopping_capture

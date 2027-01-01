@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from dataclasses import dataclass
 import io
 import json
 import os
@@ -1735,24 +1736,29 @@ AGY_ASR_MAX_CHUNK_SEC: float = 180.0
 AGY_AUDIO_MP3_BITRATE_KBPS: int = 32
 
 
+@dataclass(frozen=True)
+class _LocalCliSingleHopInputs:
+    """Named bundle of shared context/personal-history inputs for local CLI single-hop audio providers."""
+
+    ctx: AsrContext
+    mode: str
+    blocks: list[str]
+    personal_log_blocks: list[str]
+    dynamic_tail: str
+    context_chunks: int
+    context_chars: int
+    input_has_prior: bool
+    sent_vocab_hints: bool
+    sent_tail_vocab_txt: str
+    sent_skills_txt: str
+
+
 def _prepare_local_cli_single_hop_inputs(
     cfg: Config,
     context: AsrContext | Mapping[str, Any] | None,
     *,
     env: Mapping[str, str],
-) -> tuple[
-    AsrContext,
-    str,
-    list[str],
-    list[str],
-    str,
-    int,
-    int,
-    bool,
-    bool,
-    str,
-    str,
-]:
+) -> _LocalCliSingleHopInputs:
     """Prepare shared context/personal-history inputs for local CLI single-hop audio providers."""
     personal_table = _resolve_single_hop_snapshot(context, env=env)
     ctx = _coerce_context(context, env=env, personal_table=personal_table)
@@ -1799,18 +1805,18 @@ def _prepare_local_cli_single_hop_inputs(
     )
     if eff_mode == "general" and personal_log_blocks:
         ctx_chunks, ctx_chars = len(personal_log_blocks), sum(len(b) for b in personal_log_blocks)
-    return (
-        ctx,
-        eff_mode,
-        blocks,
-        personal_log_blocks,
-        dynamic_tail,
-        ctx_chunks,
-        ctx_chars,
-        input_has_prior,
-        sent_vocab_hints,
-        sent_tail_vocab_txt,
-        sent_skills_txt,
+    return _LocalCliSingleHopInputs(
+        ctx=ctx,
+        mode=eff_mode,
+        blocks=blocks,
+        personal_log_blocks=personal_log_blocks,
+        dynamic_tail=dynamic_tail,
+        context_chunks=ctx_chunks,
+        context_chars=ctx_chars,
+        input_has_prior=input_has_prior,
+        sent_vocab_hints=sent_vocab_hints,
+        sent_tail_vocab_txt=sent_tail_vocab_txt,
+        sent_skills_txt=sent_skills_txt,
     )
 
 
@@ -1887,19 +1893,7 @@ class CodexCliAudioProvider(BaseAsrProvider):
         eff_timeout = effective_single_hop_timeout_sec(self.cfg.asr.timeout_sec, wav_bytes)
         t0, overall_deadline = self._resolve_deadline(eff_timeout, deadline, stage="transcribe")
 
-        (
-            ctx,
-            eff_mode,
-            blocks,
-            personal_log_blocks,
-            dynamic_tail,
-            ctx_chunks,
-            ctx_chars,
-            input_has_prior,
-            sent_vocab_hints,
-            sent_tail_vocab_txt,
-            sent_skills_txt,
-        ) = _prepare_local_cli_single_hop_inputs(self.cfg, context, env=self.env)
+        prep = _prepare_local_cli_single_hop_inputs(self.cfg, context, env=self.env)
 
         audio_bytes, audio_fmt = _prepare_single_hop_audio(
             wav_bytes,
@@ -1910,7 +1904,11 @@ class CodexCliAudioProvider(BaseAsrProvider):
             cancel_token=cancel_token,
         )
         if eff_cancelled is not None and eff_cancelled():
-            return _empty(max(0, int(round((self.clock_fn() - t0) * 1000))), ctx_chars, ctx_chunks)
+            return _empty(
+                max(0, int(round((self.clock_fn() - t0) * 1000))),
+                prep.context_chars,
+                prep.context_chunks,
+            )
 
         if audio_fmt == "wav":
             wav_dur = _try_read_wav_duration_sec(wav_bytes)
@@ -1927,27 +1925,29 @@ class CodexCliAudioProvider(BaseAsrProvider):
         try:
             return self._engine.transcribe_audio(
                 audio_data_url,
-                context_blocks=blocks,
-                personal_log_blocks=personal_log_blocks,
-                dynamic_tail=dynamic_tail,
-                mode=eff_mode,
-                session_key=ctx.session_key,
-                general_app_bucket=ctx.general_app_bucket,
-                general_history_eviction_epoch=ctx.general_history_eviction_epoch,
-                origin_drifted=ctx.origin_drifted,
-                isolate_session=ctx.isolate_session,
-                allow_fast=(allow_fast is not False) and (ctx.allow_fast is not False) and (not ctx.isolate_session),
+                context_blocks=prep.blocks,
+                personal_log_blocks=prep.personal_log_blocks,
+                dynamic_tail=prep.dynamic_tail,
+                mode=prep.mode,
+                session_key=prep.ctx.session_key,
+                general_app_bucket=prep.ctx.general_app_bucket,
+                general_history_eviction_epoch=prep.ctx.general_history_eviction_epoch,
+                origin_drifted=prep.ctx.origin_drifted,
+                isolate_session=prep.ctx.isolate_session,
+                allow_fast=(allow_fast is not False)
+                and (prep.ctx.allow_fast is not False)
+                and (not prep.ctx.isolate_session),
                 timeout_sec=eff_timeout,
                 deadline=overall_deadline,
-                context_chars=ctx_chars,
-                context_chunks=ctx_chunks,
-                input_has_prior=input_has_prior,
-                has_vocabulary_hints=sent_vocab_hints,
+                context_chars=prep.context_chars,
+                context_chunks=prep.context_chunks,
+                input_has_prior=prep.input_has_prior,
+                has_vocabulary_hints=prep.sent_vocab_hints,
                 normalize_fn=lambda raw: _normalize_single_hop_text(
                     raw,
-                    strip_vocab_echo=sent_vocab_hints,
-                    sent_tail_vocab=sent_tail_vocab_txt,
-                    sent_skills_line=sent_skills_txt,
+                    strip_vocab_echo=prep.sent_vocab_hints,
+                    sent_tail_vocab=prep.sent_tail_vocab_txt,
+                    sent_skills_line=prep.sent_skills_txt,
                 ),
                 is_cancelled=is_cancelled,
                 cancel_token=cancel_token,
@@ -2094,19 +2094,7 @@ class AgyAudioProvider(BaseAsrProvider):
         eff_timeout = effective_single_hop_timeout_sec(self.cfg.asr.timeout_sec, wav_bytes)
         t0, overall_deadline = self._resolve_deadline(eff_timeout, deadline, stage="transcribe")
 
-        (
-            ctx,
-            eff_mode,
-            blocks,
-            personal_log_blocks,
-            dynamic_tail,
-            ctx_chunks,
-            ctx_chars,
-            input_has_prior,
-            sent_vocab_hints,
-            sent_tail_vocab_txt,
-            sent_skills_txt,
-        ) = _prepare_local_cli_single_hop_inputs(self.cfg, context, env=self.env)
+        prep = _prepare_local_cli_single_hop_inputs(self.cfg, context, env=self.env)
 
         audio_bytes, audio_fmt = _prepare_single_hop_audio(
             wav_bytes,
@@ -2117,7 +2105,11 @@ class AgyAudioProvider(BaseAsrProvider):
             cancel_token=cancel_token,
         )
         if eff_cancelled is not None and eff_cancelled():
-            return _empty(max(0, int(round((self.clock_fn() - t0) * 1000))), ctx_chars, ctx_chunks)
+            return _empty(
+                max(0, int(round((self.clock_fn() - t0) * 1000))),
+                prep.context_chars,
+                prep.context_chunks,
+            )
 
         wav_dur = _try_read_wav_duration_sec(wav_bytes)
         if wav_dur is None:
@@ -2136,27 +2128,27 @@ class AgyAudioProvider(BaseAsrProvider):
                 audio_b64,
                 mime_type=mime_type,
                 audio_duration_sec=wav_dur,
-                context_blocks=blocks,
-                personal_log_blocks=personal_log_blocks,
-                dynamic_tail=dynamic_tail,
-                mode=eff_mode,
-                session_key=ctx.session_key,
-                general_app_bucket=ctx.general_app_bucket,
-                general_history_eviction_epoch=ctx.general_history_eviction_epoch,
-                origin_drifted=ctx.origin_drifted,
-                isolate_session=ctx.isolate_session,
+                context_blocks=prep.blocks,
+                personal_log_blocks=prep.personal_log_blocks,
+                dynamic_tail=prep.dynamic_tail,
+                mode=prep.mode,
+                session_key=prep.ctx.session_key,
+                general_app_bucket=prep.ctx.general_app_bucket,
+                general_history_eviction_epoch=prep.ctx.general_history_eviction_epoch,
+                origin_drifted=prep.ctx.origin_drifted,
+                isolate_session=prep.ctx.isolate_session,
                 allow_fast=False,
                 timeout_sec=eff_timeout,
                 deadline=overall_deadline,
-                context_chars=ctx_chars,
-                context_chunks=ctx_chunks,
-                input_has_prior=input_has_prior,
-                has_vocabulary_hints=sent_vocab_hints,
+                context_chars=prep.context_chars,
+                context_chunks=prep.context_chunks,
+                input_has_prior=prep.input_has_prior,
+                has_vocabulary_hints=prep.sent_vocab_hints,
                 normalize_fn=lambda raw: _normalize_single_hop_text(
                     raw,
-                    strip_vocab_echo=sent_vocab_hints,
-                    sent_tail_vocab=sent_tail_vocab_txt,
-                    sent_skills_line=sent_skills_txt,
+                    strip_vocab_echo=prep.sent_vocab_hints,
+                    sent_tail_vocab=prep.sent_tail_vocab_txt,
+                    sent_skills_line=prep.sent_skills_txt,
                 ),
                 is_cancelled=is_cancelled,
                 cancel_token=cancel_token,

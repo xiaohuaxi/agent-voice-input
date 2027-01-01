@@ -191,6 +191,7 @@ _AGY_NON_RETRYABLE_SOURCES: frozenset[str] = frozenset(
         "max_tokens",
         "max_turn_requests",
         "cancelled",
+        "upstream_cancelled",
         "payload_too_large",
     }
 )
@@ -456,13 +457,28 @@ def _hot_clean_session_files(iso_app_dir: Path, sid: str) -> int:
     return skipped_errors
 
 
-def _cold_clean_iso_app_dir(iso_app_dir: Path) -> None:
-    """Clear session artifacts and isolated token inside ``iso_app_dir`` after worker exit."""
-    if not _is_real_nonlink_dir(iso_app_dir.parent) or not _is_real_nonlink_dir(iso_app_dir):
-        return
+def _cold_clean_iso_app_dir(iso_app_dir: Path) -> bool:
+    """Clear session artifacts and isolated token inside ``iso_app_dir`` after worker exit.
 
+    Returns ``True`` only when ``brain/`` is confirmed absent/removed (or ``iso_app_dir``
+    itself does not exist); returns ``False`` on symlink/reparse violations or persistent
+    deletion failures so the caller detaches the directory instead of reusing it.
+    """
+    for cur in (iso_app_dir.parent, iso_app_dir):
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if _os_compat.is_reparse_link(st) or not stat.S_ISDIR(st.st_mode):
+            return False
+
+    brain_cleaned = True
     for sub in _AGY_COLD_CLEAN_DIRS:
-        _os_compat.safe_rmtree_nofollow(iso_app_dir / sub, ignore_errors=True)
+        ok = _os_compat.safe_rmtree_nofollow(iso_app_dir / sub, ignore_errors=True)
+        if sub == "brain" and not ok:
+            brain_cleaned = False
 
     try:
         with os.scandir(iso_app_dir) as it:
@@ -479,6 +495,17 @@ def _cold_clean_iso_app_dir(iso_app_dir: Path) -> None:
             _os_compat.safe_rmtree_nofollow(Path(entry.path), ignore_errors=True)
 
     _remove_isolated_oauth_token(iso_app_dir, context="cold cleanup")
+
+    if brain_cleaned:
+        try:
+            os.lstat(iso_app_dir / "brain")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            brain_cleaned = False
+        else:
+            brain_cleaned = False
+    return brain_cleaned
 
 
 def _try_acquire_iso_mgr_lock(
@@ -982,10 +1009,13 @@ def _agy_fit_audio_text_blocks(
     dynamic_tail: str,
     reminder: str,
     max_bytes: int | None = None,
+    *,
+    sent_stats_out: list[int] | None = None,
 ) -> tuple[str, bool, bool, bool, bool]:
     """Fit cold-turn audio text blocks (leading context/tail + trailing reminder) within ``max_bytes``.
 
     Never counts base64 audio bytes. Returns ``(leading_text, kept_vocab, kept_prior, trimmed, static_trimmed)``.
+    When ``sent_stats_out`` is provided, populates ``[kept_hist_chunks, kept_hist_chars]``.
     """
     limit = _AGY_MAX_PROMPT_BYTES if max_bytes is None else int(max_bytes)
     rem_bytes = len(reminder.encode("utf-8"))
@@ -998,6 +1028,8 @@ def _agy_fit_audio_text_blocks(
     leading_budget = limit - rem_bytes - prefix_bytes
     if leading_budget <= 0:
         has_any = bool(context_blocks or seed_personal_blocks or (dynamic_tail or "").strip())
+        if sent_stats_out is not None:
+            sent_stats_out[:] = [0, 0]
         return "", False, False, has_any, bool(context_blocks or seed_personal_blocks)
 
     tail_clean = (dynamic_tail or "").strip()
@@ -1056,6 +1088,8 @@ def _agy_fit_audio_text_blocks(
     parts = [*kept_prefix, *kept_hist_rev, *([kept_tail] if kept_tail else [])]
     leading_text = f"{_AGY_PROMPT_PREFIX}" + "\n\n".join(parts) if parts else ""
     kept_prior = any(b.startswith("<prior_session_reference") for b in kept_hist_rev)
+    if sent_stats_out is not None:
+        sent_stats_out[:] = [len(kept_hist_rev), sum(len(b) for b in kept_hist_rev)]
     return leading_text, kept_vocab, kept_prior, trimmed, static_trimmed
 
 
@@ -1103,6 +1137,20 @@ class _AgyThreadState:
     last_used_mono: float = 0.0
     has_personal_history: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def reset(self) -> str:
+        """Reset all per-session runtime state and return the previous ``conversation_id``."""
+        old_cid = self.conversation_id
+        self.conversation_id = ""
+        self.turn_count = 0
+        self.sent_blocks = ()
+        self.has_prior = False
+        self.eviction_epoch = 0
+        self.system_prompt_appended = False
+        self.audio_sec_total = 0.0
+        self.last_used_mono = 0.0
+        self.has_personal_history = False
+        return old_cid
 
 
 def _agy_child_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -1755,6 +1803,8 @@ class _AgyRpcChannel:
                 rej_id = _agy_select_reject_option_id(opts)
                 self.denied_calls.append(True)
                 if rej_id is not None:
+                    if self.fail_fast_on_permission:
+                        self.emergency_kill = True
                     self.send_rpc(
                         {
                             "jsonrpc": "2.0",
@@ -1763,7 +1813,6 @@ class _AgyRpcChannel:
                         }
                     )
                     if self.fail_fast_on_permission:
-                        self.emergency_kill = True
                         self.check_tools_and_denial()
                 else:
                     self.emergency_kill = True
@@ -2105,15 +2154,7 @@ class AgyRefiner(BaseRefiner):
     def _clear_all_thread_cids(self) -> None:
         with self._threads_lock:
             for st in self._threads.values():
-                st.conversation_id = ""
-                st.turn_count = 0
-                st.sent_blocks = ()
-                st.has_prior = False
-                st.eviction_epoch = 0
-                st.system_prompt_appended = False
-                st.audio_sec_total = 0.0
-                st.last_used_mono = 0.0
-                st.has_personal_history = False
+                st.reset()
             self._retired_sids.clear()
 
     def _queue_retired_sid(self, sid: str) -> None:
@@ -2134,15 +2175,33 @@ class AgyRefiner(BaseRefiner):
                 context,
             )
 
-    def _cold_clean_after_worker_stop(self, *, clear_threads: bool = True) -> None:
+    def _cold_clean_after_worker_stop(
+        self,
+        *,
+        clear_threads: bool = True,
+        expected_iso_root: Path | None = None,
+    ) -> bool:
         self._flush_hot_clean_error_summary(context="cold cleanup")
-        iso_app_dir = self._get_iso_app_dir()
+        cur_iso = self._get_iso_root()
+        if expected_iso_root is not None and cur_iso != expected_iso_root:
+            if clear_threads:
+                self._clear_all_thread_cids()
+            return True
+        iso_app_dir = (cur_iso / _AGY_ISO_APP_DIR_NAME) if cur_iso is not None else None
+        brain_cleaned = True
         if iso_app_dir is not None:
-            _cold_clean_iso_app_dir(iso_app_dir)
+            brain_cleaned = _cold_clean_iso_app_dir(iso_app_dir)
         if clear_threads:
             self._clear_all_thread_cids()
+        if not brain_cleaned and cur_iso is not None:
+            self._detach_iso_instance_dir(
+                expected_iso_root=cur_iso,
+                reason="cold cleanup could not confirm brain/ removal",
+            )
+            return False
         with self._state_lock:
             self._cold_clean_pending = False
+        return True
 
     @staticmethod
     def _entry_applies_to_iso(entry_iso: Path | None, target_iso: Path | None) -> bool:
@@ -2223,8 +2282,13 @@ class AgyRefiner(BaseRefiner):
                 target_ok = False
         return target_ok
 
-    def _detach_iso_instance_dir(self, *, expected_iso_root: Path | None = None) -> None:
-        """Unbind current isolated dir without deleting it when worker exit could not be confirmed."""
+    def _detach_iso_instance_dir(
+        self,
+        *,
+        expected_iso_root: Path | None = None,
+        reason: str = "worker stop did not confirm exit",
+    ) -> None:
+        """Unbind current isolated dir without deleting it so orphan cleanup can reclaim it later."""
         with self._workdir_lock:
             if expected_iso_root is not None and self._iso_root != expected_iso_root:
                 return
@@ -2248,7 +2312,8 @@ class AgyRefiner(BaseRefiner):
                     entry.detached = True
         if iso_root is not None:
             logger.warning(
-                "agy worker stop did not confirm exit; detaching isolated dir %s for later orphan cleanup",
+                "agy %s; detaching isolated dir %s for later orphan cleanup",
+                reason,
                 iso_root.name,
             )
         if iso_lock is not None:
@@ -2278,7 +2343,9 @@ class AgyRefiner(BaseRefiner):
             w_iso = getattr(worker, "iso_root", None)
             self._clear_all_thread_cids()
             if confirmed_dead:
-                self._cold_clean_after_worker_stop(clear_threads=False)
+                self._cold_clean_after_worker_stop(
+                    clear_threads=False, expected_iso_root=w_iso
+                )
             else:
                 self._detach_iso_instance_dir(expected_iso_root=w_iso)
         return confirmed_dead
@@ -2398,6 +2465,54 @@ class AgyRefiner(BaseRefiner):
                     with self._state_lock:
                         self._hot_clean_skipped_errors += skipped
         return worker.is_alive()
+
+    def _drain_retired_after_turn(
+        self,
+        *,
+        overall_deadline: float,
+        is_aborted: Callable[[], bool],
+    ) -> bool:
+        """Drain queued retired sessions on the active live worker within bounded hot-cleanup budget.
+
+        Returns ``True`` when the live worker remains healthy (or nothing was queued), or ``False``
+        if the worker died or was discarded during cleanup.
+        """
+        with self._state_lock:
+            live_w = self._worker
+        with self._threads_lock:
+            has_retired = bool(self._retired_sids)
+        if live_w is None or not live_w.is_alive() or not has_retired:
+            return live_w is None or live_w.is_alive()
+        rem_overall = max(0.0, overall_deadline - self.clock_fn())
+        hot_dl = (
+            min(overall_deadline, time.monotonic() + _AGY_HOT_CLEANUP_MAX_SEC)
+            if self.clock_fn is time.monotonic
+            else (time.monotonic() + min(_AGY_HOT_CLEANUP_MAX_SEC, rem_overall))
+        )
+        try:
+            worker_ok = self._drain_retired_sessions_on_worker(
+                live_w, deadline=hot_dl, is_aborted=is_aborted
+            )
+        except Exception:
+            self._discard_worker(live_w, fast=True)
+            return False
+        return worker_ok and live_w.is_alive()
+
+    @staticmethod
+    def _require_worker_audio_capabilities(worker: _AgyWorker) -> None:
+        """Fail closed unless ``worker`` advertises both ACP audio and ``systemPrompt.append``."""
+        if not worker.supports_prompt_audio:
+            raise _AgyRpcError(
+                "agy CLI does not support ACP native audio "
+                "(promptCapabilities.audio=true required); upgrade to agy >= 1.6.7",
+                source="config",
+            )
+        if not worker.supports_system_prompt_append:
+            raise _AgyRpcError(
+                "agy CLI does not support ACP systemPrompt.append required for "
+                "single-hop audio; upgrade to agy >= 1.6.7",
+                source="config",
+            )
 
     def _ensure_agent_workdir(self) -> Path:
         with self._workdir_lock:
@@ -2690,6 +2805,7 @@ class AgyRefiner(BaseRefiner):
         use_audio_model_matcher: bool = False,
         probe_session_only: bool = False,
         media_cleanup_failed_out: list[bool] | None = None,
+        worker_out: list[_AgyWorker | None] | None = None,
     ) -> tuple[str, str, str, _TokenUsageTuple, int]:
         """Run one ACP turn (reusing the warm ``agy acp`` worker when ``reuse_worker=True``)."""
         t_start = time.monotonic()
@@ -2697,6 +2813,9 @@ class AgyRefiner(BaseRefiner):
         eff_deadline = float(deadline) if deadline is not None else (t_start + timeout_s)
         eff_cancelled = _combine_cancel_check(is_cancelled, cancel_token)
         use_reusable = bool(reuse_worker)
+        is_audio_session = bool(
+            require_audio or audio_block is not None or use_audio_model_matcher or self._audio_mode
+        )
         is_handshake_only = (
             prompt_text is None and audio_block is None and not probe_session_only
         )
@@ -2812,13 +2931,31 @@ class AgyRefiner(BaseRefiner):
                         edata.get("stopReason") or edata.get("stop_reason") or edata.get("status") or ""
                     ).strip().lower()
                     if estatus in ("max_tokens", "cancelled", "max_turn_requests"):
+                        err_src = "upstream_cancelled" if estatus == "cancelled" else estatus
                         raise _AgyRpcError(
                             f"agy RPC error ({method}{code_bit}, stopReason={estatus})",
-                            source=estatus,
+                            source=err_src,
                         )
                 raise _AgyRpcError(f"agy RPC error ({method}{code_bit})", source="status")
+            if "result" not in resp_msg:
+                raise _AgyRpcError(
+                    f"agy malformed RPC response ({method}: missing result)",
+                    source="protocol",
+                )
             res = resp_msg.get("result")
-            return res if isinstance(res, Mapping) else {}
+            if method == "session/list":
+                if res is not None and not isinstance(res, Mapping):
+                    raise _AgyRpcError(
+                        f"agy malformed RPC result ({method})",
+                        source="protocol",
+                    )
+                return res if isinstance(res, Mapping) else {}
+            if not isinstance(res, Mapping):
+                raise _AgyRpcError(
+                    f"agy malformed RPC result ({method})",
+                    source="protocol",
+                )
+            return res
 
         try:
             init_ms = 0
@@ -2863,8 +3000,10 @@ class AgyRefiner(BaseRefiner):
                 deadline=eff_deadline,
                 timeout_s=timeout_s,
                 is_aborted=_is_aborted,
+                fail_fast_on_permission=is_audio_session,
             )
 
+            init_res: Mapping[str, Any] = {}
             if not reused_worker:
                 init_res = _unwrap_rpc(
                     chan.rpc_call(
@@ -2879,48 +3018,25 @@ class AgyRefiner(BaseRefiner):
                 worker.supports_system_prompt_append = _agy_supports_system_prompt_append(init_res)
                 worker.supports_session_close = _agy_supports_session_close(init_res)
                 worker.supports_prompt_audio = _agy_supports_prompt_audio(init_res)
-                if require_audio:
-                    if not worker.supports_prompt_audio:
-                        raise _AgyRpcError(
-                            "agy CLI does not support ACP native audio "
-                            "(promptCapabilities.audio=true required); upgrade to agy >= 1.6.7",
-                            source="config",
-                        )
-                    if not worker.supports_system_prompt_append:
-                        raise _AgyRpcError(
-                            "agy CLI does not support ACP systemPrompt.append required for "
-                            "single-hop audio; upgrade to agy >= 1.6.7",
-                            source="config",
-                        )
-                if is_handshake_only:
-                    if warm_backend and _agy_should_probe_session_list(init_res):
-                        list_resp = chan.rpc_call("session/list", {})
-                        list_err = list_resp.get("error")
-                        if list_err is not None:
-                            err_code = list_err.get("code") if isinstance(list_err, Mapping) else None
-                            if err_code != -32601:
-                                _unwrap_rpc(list_resp, "session/list")
-                    init_ms = max(0, int(round((time.monotonic() - t_start) * 1000)))
-                    turn_ok = True
-                    return "", "", "", _EMPTY_USAGE, init_ms
+            if require_audio:
+                self._require_worker_audio_capabilities(worker)
+            if is_handshake_only:
+                if not reused_worker and warm_backend and _agy_should_probe_session_list(init_res):
+                    list_resp = chan.rpc_call("session/list", {})
+                    list_err = list_resp.get("error")
+                    if list_err is not None:
+                        err_code = list_err.get("code") if isinstance(list_err, Mapping) else None
+                        if err_code != -32601:
+                            _unwrap_rpc(list_resp, "session/list")
+                init_ms = (
+                    max(0, int(round((time.monotonic() - t_start) * 1000)))
+                    if not reused_worker
+                    else 0
+                )
+                turn_ok = True
+                return "", "", "", _EMPTY_USAGE, init_ms
+            if not reused_worker:
                 init_ms = max(0, int(round((time.monotonic() - t_start) * 1000)))
-            else:
-                if require_audio:
-                    if not worker.supports_prompt_audio:
-                        raise _AgyRpcError(
-                            "agy CLI does not support ACP native audio "
-                            "(promptCapabilities.audio=true required); upgrade to agy >= 1.6.7",
-                            source="config",
-                        )
-                    if not worker.supports_system_prompt_append:
-                        raise _AgyRpcError(
-                            "agy CLI does not support ACP systemPrompt.append required for "
-                            "single-hop audio; upgrade to agy >= 1.6.7",
-                            source="config",
-                        )
-                if is_handshake_only:
-                    turn_ok = True
-                    return "", "", "", _EMPTY_USAGE, 0
 
             if conversation_id and not reused_worker:
                 logger.info(
@@ -3064,6 +3180,7 @@ class AgyRefiner(BaseRefiner):
                             ),
                             "session/set_config_option",
                         )
+                        reported_model = ""
                         if isinstance(cfg_res.get("configOptions"), list):
                             config_options = list(cfg_res["configOptions"])
                             model_entry = _agy_config_entry(config_options, "model")
@@ -3080,9 +3197,15 @@ class AgyRefiner(BaseRefiner):
                                     f"(currentValue={safe_reported!r})",
                                     source="config",
                                 )
-                            current_model = reported_model or target_model
-                        else:
-                            current_model = target_model
+                        if use_audio_model_matcher and (
+                            not reported_model or reported_model.lower() != target_model.lower()
+                        ):
+                            safe_target = _agy_safe_model_label(target_model, self.env, self.cfg)
+                            raise _AgyRpcError(
+                                f"agy ACP model switch to {safe_target!r} was not confirmed in configOptions",
+                                source="config",
+                            )
+                        current_model = reported_model or target_model
 
                     resolved_model = target_model or current_model or requested_model
                     eff_tl = _agy_match_effort(
@@ -3203,16 +3326,19 @@ class AgyRefiner(BaseRefiner):
             stop_reason = prompt_res.get("stopReason")
             streamed = "".join(chan.text_chunks)
             raw_res_resp = prompt_res.get("response") if isinstance(prompt_res.get("response"), str) else ""
-            out_text = streamed.strip() or raw_res_resp.strip()
+            # Validate BOTH streamed text and final result.response before selecting output
+            # so a non-empty stream prefix can never mask an explicit policy/filter notice.
             _agy_check_filter_and_refusal(
-                [out_text],
+                [streamed, raw_res_resp],
                 stop_reason=stop_reason,
                 edata=prompt_res,
             )
+            out_text = streamed.strip() or raw_res_resp.strip()
             if stop_reason not in ("end_turn", None):
                 s_low = str(stop_reason).strip().lower()
                 if s_low in _AGY_KNOWN_ERROR_STOPS:
-                    raise _AgyRpcError(f"agy stopReason={s_low}", source=s_low)
+                    stop_src = "upstream_cancelled" if s_low == "cancelled" else s_low
+                    raise _AgyRpcError(f"agy stopReason={s_low}", source=stop_src)
                 raise _AgyRpcError("agy ACP unexpected stopReason", source="status")
 
             if not out_text and not allow_empty_output:
@@ -3221,6 +3347,8 @@ class AgyRefiner(BaseRefiner):
             if thought_stats_out is not None and len(thought_stats_out) >= 2:
                 thought_stats_out[0] = chan.thought_chunks
                 thought_stats_out[1] = chan.thought_chars
+            if worker_out is not None and worker_out:
+                worker_out[0] = worker
             turn_ok = True
             return out_text, sid, resolved_model, usage, init_ms
         finally:
@@ -3703,15 +3831,9 @@ class AgyRefiner(BaseRefiner):
                     # post-dispatch timeout/cancel/EOF/echo failure never leaves a dirty thread behind.
                     if thread_state is not None and not thread_cleared:
                         thread_cleared = True
-                        old_cid = thread_state.conversation_id
+                        old_cid = thread_state.reset()
                         if old_cid and old_cid not in retired_in_turn:
                             retired_in_turn.append(old_cid)
-                        thread_state.conversation_id = ""
-                        thread_state.turn_count = 0
-                        thread_state.sent_blocks = ()
-                        thread_state.has_prior = False
-                        thread_state.eviction_epoch = 0
-                        thread_state.system_prompt_appended = False
 
                 # Reap any exited, stale, or clock-drifted worker BEFORE computing resume_cid/delta
                 # so cold cleanup clears self._threads prior to prompt construction.
@@ -4038,26 +4160,12 @@ class AgyRefiner(BaseRefiner):
                 if turn_sid and turn_sid != committed_sid:
                     self._queue_retired_sid(turn_sid)
                 if keep_worker:
-                    with self._state_lock:
-                        live_w = self._worker
                     with self._threads_lock:
                         has_retired = bool(self._retired_sids)
-                    if live_w is not None and live_w.is_alive() and has_retired:
-                        rem_overall = overall_deadline - self.clock_fn()
-                        hot_dl = (
-                            min(overall_deadline, time.monotonic() + _AGY_HOT_CLEANUP_MAX_SEC)
-                            if self.clock_fn is time.monotonic
-                            else (time.monotonic() + min(_AGY_HOT_CLEANUP_MAX_SEC, rem_overall))
-                        )
-                        worker_ok = True
-                        try:
-                            worker_ok = self._drain_retired_sessions_on_worker(
-                                live_w, deadline=hot_dl, is_aborted=_is_aborted
-                            )
-                        except Exception:
-                            self._discard_worker(live_w, fast=True)
-                            worker_ok = False
-                        if not worker_ok or not live_w.is_alive():
+                    if has_retired:
+                        if not self._drain_retired_after_turn(
+                            overall_deadline=overall_deadline, is_aborted=_is_aborted
+                        ):
                             keep_worker = False
                         res = replace(res, latency_ms=max(res.latency_ms, _ms(t0, self.clock_fn)))
             elif local_payload_reject_box[0] and not acp_touched_box[0] and not self._closed:
@@ -4155,12 +4263,7 @@ class AgyRefiner(BaseRefiner):
             slot = self._threads.pop(thread_key, None)
         if slot is None or not slot.conversation_id:
             return False
-        old_sid = slot.conversation_id
-        slot.conversation_id = ""
-        slot.turn_count = 0
-        slot.audio_sec_total = 0.0
-        slot.last_used_mono = 0.0
-        slot.sent_blocks = ()
+        old_sid = slot.reset()
         if self._worker_lock.acquire(timeout=_AGY_HOT_CLEANUP_MAX_SEC):
             try:
                 with self._state_lock:
@@ -4412,24 +4515,16 @@ class AgyRefiner(BaseRefiner):
                 attempt_no += 1
                 thought_stats_box: list[int] = [0, 0]
                 media_cleanup_failed_box: list[bool] = [False]
+                turn_worker_box: list[_AgyWorker | None] = [None]
                 thread_cleared = False
 
                 def _clear_audio_thread_state() -> None:
                     nonlocal thread_cleared
                     if thread_state is not None and not thread_cleared:
                         thread_cleared = True
-                        old_cid = thread_state.conversation_id
+                        old_cid = thread_state.reset()
                         if old_cid and old_cid not in retired_in_turn:
                             retired_in_turn.append(old_cid)
-                        thread_state.conversation_id = ""
-                        thread_state.turn_count = 0
-                        thread_state.sent_blocks = ()
-                        thread_state.has_prior = False
-                        thread_state.eviction_epoch = 0
-                        thread_state.system_prompt_appended = False
-                        thread_state.audio_sec_total = 0.0
-                        thread_state.last_used_mono = 0.0
-                        thread_state.has_personal_history = False
 
                 live_worker = self._reap_unusable_worker_locked(agy_bin=agy_bin, workdir=workdir)
                 resume_cid = ""
@@ -4439,6 +4534,7 @@ class AgyRefiner(BaseRefiner):
                 prev_has_personal = False
                 delta_blocks: list[str] = []
                 now_mono = float(self.clock_fn())
+                single_turn_over_limit = dur_s > _AGY_AUDIO_MAX_CUMULATIVE_SEC
 
                 if thread_state is not None and thread_state.conversation_id:
                     idle_age = now_mono - thread_state.last_used_mono
@@ -4448,8 +4544,11 @@ class AgyRefiner(BaseRefiner):
                     )
                     can_reuse_meta = (
                         live_worker is not None
+                        and not single_turn_over_limit
                         and thread_state.turn_count < _AGY_AUDIO_MAX_TURNS
                         and thread_state.audio_sec_total < _AGY_AUDIO_MAX_CUMULATIVE_SEC
+                        and (thread_state.audio_sec_total + dur_s)
+                        <= _AGY_AUDIO_MAX_CUMULATIVE_SEC + 1e-9
                         and within_idle_ttl
                         and thread_state.model == requested_model
                         and thread_state.effort == effort_key
@@ -4475,10 +4574,28 @@ class AgyRefiner(BaseRefiner):
                     else:
                         _clear_audio_thread_state()
 
+                # When rotating away from a prior session (e.g. cumulative > 600s, idle TTL,
+                # or single > 600s clip), close and hot-clean the old session before opening a new one.
+                if (
+                    not resume_cid
+                    and retired_in_turn
+                    and live_worker is not None
+                    and live_worker.is_alive()
+                ):
+                    for old_cid in retired_in_turn:
+                        self._queue_retired_sid(old_cid)
+                    retired_in_turn.clear()
+                    self._drain_retired_after_turn(
+                        overall_deadline=overall_deadline, is_aborted=_is_aborted
+                    )
+
                 wall_attempt_dl = overall_deadline if self.clock_fn is time.monotonic else None
                 track_sess = thread_state is not None
 
-                def _run_cold_audio() -> tuple[str, str, str, _TokenUsageTuple, int, bool, bool, bool]:
+                def _run_cold_audio() -> tuple[
+                    str, str, str, _TokenUsageTuple, int, bool, bool, bool, int, int
+                ]:
+                    cold_sent_stats = [0, 0]
                     leading_txt, kept_vocab, kept_prior, trimmed, static_trimmed = (
                         _agy_fit_audio_text_blocks(
                             blocks,
@@ -4486,6 +4603,7 @@ class AgyRefiner(BaseRefiner):
                             dynamic_tail,
                             audio_reminder,
                             max_bytes=_AGY_MAX_PROMPT_BYTES,
+                            sent_stats_out=cold_sent_stats,
                         )
                     )
                     if trimmed:
@@ -4497,8 +4615,10 @@ class AgyRefiner(BaseRefiner):
                             kept_prior,
                             static_trimmed,
                         )
-                    can_commit = ((not has_input_vocab) or kept_vocab) and not (
-                        general_history_allowed and static_trimmed
+                    can_commit = (
+                        ((not has_input_vocab) or kept_vocab)
+                        and not (general_history_allowed and static_trimmed)
+                        and not single_turn_over_limit
                     )
                     rem_t = overall_deadline - self.clock_fn()
                     if rem_t <= 0:
@@ -4507,6 +4627,7 @@ class AgyRefiner(BaseRefiner):
                             source="hard_timeout",
                         )
                     sys_appended_box = [False]
+                    turn_worker_box[0] = None
                     out_t, new_sid, new_mod, new_usage, new_init_ms = self._run_acp_session(
                         agy_bin=agy_bin,
                         workdir=workdir,
@@ -4533,25 +4654,40 @@ class AgyRefiner(BaseRefiner):
                         allow_empty_output=True,
                         use_audio_model_matcher=True,
                         media_cleanup_failed_out=media_cleanup_failed_box,
+                        worker_out=turn_worker_box,
                     )
                     _clear_audio_thread_state()
+                    eff_chunks = (
+                        cold_sent_stats[0]
+                        if (static_trimmed and (context_chunks > 0 or context_chars > 0))
+                        else context_chunks
+                    )
+                    eff_chars = (
+                        cold_sent_stats[1]
+                        if (static_trimmed and (context_chunks > 0 or context_chars > 0))
+                        else context_chars
+                    )
                     return (
                         out_t,
                         new_sid,
                         new_mod,
                         new_usage,
                         new_init_ms,
-                        kept_prior or input_has_prior,
+                        kept_prior,
                         can_commit,
                         bool(seed_personal_blocks),
+                        eff_chunks,
+                        eff_chars,
                     )
 
                 try:
                     run_cold = not resume_cid
                     resumed = False
-                    turn_has_prior = input_has_prior
+                    turn_has_prior = False
                     can_commit_sid = True
                     turn_has_personal = bool(seed_personal_blocks)
+                    turn_ctx_chunks = context_chunks
+                    turn_ctx_chars = context_chars
                     if resume_cid:
                         tail_clean = (dynamic_tail or "").strip()
                         warm_parts = [*delta_blocks, *([tail_clean] if tail_clean else [])]
@@ -4579,6 +4715,7 @@ class AgyRefiner(BaseRefiner):
                                         f"agy audio did not finish within {eff_timeout:.1f}s",
                                         source="hard_timeout",
                                     )
+                                turn_worker_box[0] = None
                                 out_txt, sid, res_mod, usage, init_ms = self._run_acp_session(
                                     agy_bin=agy_bin,
                                     workdir=workdir,
@@ -4604,6 +4741,7 @@ class AgyRefiner(BaseRefiner):
                                     allow_empty_output=True,
                                     use_audio_model_matcher=True,
                                     media_cleanup_failed_out=media_cleanup_failed_box,
+                                    worker_out=turn_worker_box,
                                 )
                                 _clear_audio_thread_state()
                                 resumed = True
@@ -4636,10 +4774,12 @@ class AgyRefiner(BaseRefiner):
                             turn_has_prior,
                             can_commit_sid,
                             turn_has_personal,
+                            turn_ctx_chunks,
+                            turn_ctx_chars,
                         ) = _run_cold_audio()
                         resumed = False
                 except _AgyRpcError as exc:
-                    if exc.source == "cancelled" or _is_aborted():
+                    if _is_aborted() or exc.source == "cancelled":
                         return _empty_asr(
                             retries=retries_used,
                             retry_reasons=retry_reasons,
@@ -4700,6 +4840,15 @@ class AgyRefiner(BaseRefiner):
                     err.retry_reasons = cap_asr_retry_reasons(retry_reasons)
                     raise err from None
 
+                if _is_aborted():
+                    keep_worker = False
+                    return _empty_asr(
+                        retries=retries_used,
+                        retry_reasons=retry_reasons,
+                        lock_wait_ms=lock_wait_ms,
+                        session_init_ms=max(0, int(round(session_init_sec_box[0] * 1000))),
+                    )
+
                 if out_txt and _is_protocol_block_echo(
                     out_txt,
                     "",
@@ -4745,6 +4894,26 @@ class AgyRefiner(BaseRefiner):
                 in_tok, cached_tok, out_tok, rsn_tok = usage
 
                 media_failed = bool(media_cleanup_failed_box[0])
+                post_aborted = _is_aborted()
+                if post_aborted:
+                    # Late local cancel / close observed after RPC response: never commit
+                    # the session and force worker teardown + cold cleanup in finally.
+                    keep_worker = False
+                    return _empty_asr(
+                        retries=retries_used,
+                        retry_reasons=retry_reasons,
+                        lock_wait_ms=lock_wait_ms,
+                        session_init_ms=max(0, int(round(session_init_sec_box[0] * 1000))),
+                    )
+
+                within_budget = self.clock_fn() <= overall_deadline + 1e-9
+                with self._state_lock:
+                    live_w_commit = self._worker
+                worker_valid = (
+                    live_w_commit is not None
+                    and (turn_worker_box[0] is None or live_w_commit is turn_worker_box[0])
+                    and live_w_commit.is_alive()
+                )
                 hit_secret = (
                     bool(out_txt)
                     and redact_secrets(
@@ -4762,18 +4931,20 @@ class AgyRefiner(BaseRefiner):
                 next_audio_sec = (prev_audio_sec + dur_s) if resumed else dur_s
 
                 committed_sid = ""
-                if media_failed:
-                    # Worker was already discarded & cold-cleaned in _run_acp_session; retire session too.
+                evicted_sids: set[str] = set()
+                if media_failed or not within_budget or not worker_valid:
+                    # Never commit a session when media cleanup failed, overall budget elapsed,
+                    # or the owning worker is no longer valid; retire worker & cold-clean in finally.
                     keep_worker = False
                 else:
                     keep_worker = self._idle_ttl_sec > 0 and not self._closed
                     if hit_secret:
-                        with self._state_lock:
-                            live_w_sec = self._worker
-                        if sid and live_w_sec is not None and live_w_sec.is_alive():
-                            if not self._evict_secret_sid_on_live_worker(
-                                live_w_sec, sid, is_aborted=_is_aborted
+                        if sid and live_w_commit is not None and live_w_commit.is_alive():
+                            if self._evict_secret_sid_on_live_worker(
+                                live_w_commit, sid, is_aborted=_is_aborted
                             ):
+                                evicted_sids.add(sid)
+                            else:
                                 keep_worker = False
                         elif sid:
                             self._queue_retired_sid(sid)
@@ -4782,8 +4953,9 @@ class AgyRefiner(BaseRefiner):
                         and sid
                         and normalized
                         and can_commit_sid
+                        and not single_turn_over_limit
                         and next_turns < _AGY_AUDIO_MAX_TURNS
-                        and next_audio_sec < _AGY_AUDIO_MAX_CUMULATIVE_SEC
+                        and next_audio_sec < _AGY_AUDIO_MAX_CUMULATIVE_SEC - 1e-9
                     ):
                         committed_sid = sid
                         thread_state.conversation_id = sid
@@ -4805,34 +4977,14 @@ class AgyRefiner(BaseRefiner):
                         self._queue_retired_sid(sid)
 
                     for old_cid in retired_in_turn:
-                        if old_cid and old_cid != committed_sid:
+                        if old_cid and old_cid != committed_sid and old_cid not in evicted_sids:
                             self._queue_retired_sid(old_cid)
 
                     if keep_worker:
-                        with self._state_lock:
-                            live_w = self._worker
-                        with self._threads_lock:
-                            has_retired = bool(self._retired_sids)
-                        if live_w is not None and live_w.is_alive() and has_retired:
-                            rem_overall = max(0.0, overall_deadline - self.clock_fn())
-                            hot_dl = (
-                                min(overall_deadline, time.monotonic() + _AGY_HOT_CLEANUP_MAX_SEC)
-                                if self.clock_fn is time.monotonic
-                                else (
-                                    time.monotonic()
-                                    + min(_AGY_HOT_CLEANUP_MAX_SEC, rem_overall)
-                                )
-                            )
-                            worker_ok = True
-                            try:
-                                worker_ok = self._drain_retired_sessions_on_worker(
-                                    live_w, deadline=hot_dl, is_aborted=_is_aborted
-                                )
-                            except Exception:
-                                self._discard_worker(live_w, fast=True)
-                                worker_ok = False
-                            if not worker_ok or not live_w.is_alive():
-                                keep_worker = False
+                        if not self._drain_retired_after_turn(
+                            overall_deadline=overall_deadline, is_aborted=_is_aborted
+                        ):
+                            keep_worker = False
 
                 return AsrResult(
                     text=normalized,
@@ -4845,8 +4997,8 @@ class AgyRefiner(BaseRefiner):
                     cached_input_tokens=cached_tok,
                     output_tokens=out_tok,
                     reasoning_tokens=rsn_tok,
-                    context_chars=context_chars,
-                    context_chunks=context_chunks,
+                    context_chars=turn_ctx_chars,
+                    context_chunks=turn_ctx_chunks,
                     retry_reasons=cap_asr_retry_reasons(retry_reasons),
                     init_ms=init_ms,
                     lock_wait_ms=lock_wait_ms,
@@ -4900,7 +5052,7 @@ class AgyRefiner(BaseRefiner):
                         )
                     if can_act:
                         if confirmed_dead and not iso_unconfirmed:
-                            self._cold_clean_after_worker_stop()
+                            self._cold_clean_after_worker_stop(expected_iso_root=w_iso)
                         else:
                             self._detach_iso_instance_dir(expected_iso_root=w_iso)
                 finally:
