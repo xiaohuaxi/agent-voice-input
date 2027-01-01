@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.1] - 2027-01-01
+
+> Note: `0.34.0` was tagged only and not published to PyPI or GitHub Releases because the release workflow uncovered a wall-clock timing race in `tests/test_agy_refiner.py` on `macos-15`; `0.34.1` carries forward all `agy` per-instance isolated storage, hot/cold cleanup, and `gemini-4-hydrogen` default text refiner changes from `0.34.0` alongside the deterministic test synchronization fixes below.
+
+### Fixed
+- **Deterministic fake-clock & event-gated synchronization in `agy` isolated-storage tests (`tests/test_agy_refiner.py`)**:
+  - Replaced the real-sleep `session_close_slow_200ms` shared-budget race (`0.55s` vs. `2 × 0.22s`) in `test_r1_p1_3_p1_4_session_close_protocol_tools_budget_and_latency` with a deterministic fake monotonic clock proxy (`+0.22s` per completed `session/close` RPC, zero wall-clock `sleep`) verifying exact 2-RPC stop semantics, preserved remaining session artifacts, and live worker retention; widened the companion `session_close_hang` turn budget margin (`0.35s → 0.8s`, still well below `_AGY_HOT_CLEANUP_MAX_SEC = 2.5s`) and replaced the fixed `time.sleep(0.05)` wait in `test_r1_p0_1_concurrent_alloc_vs_orphan_scan_barrier` with deterministic `_try_acquire_iso_mgr_lock` event synchronization.
+
 ## [0.34.0] - 2027-01-01
+
+> Note: Tagged only; not published to PyPI or GitHub Releases (superseded by `0.34.1` after `macos-15` release CI exposed a wall-clock test race in `tests/test_agy_refiner.py`).
 
 ### Changed
 - **`agy` per-instance isolated storage, hot/cold cleanup & `gemini-4-hydrogen` default text refiner model (`refiner_agy.py`, `_os_compat.py`, `config.py`, `hud.py`)**:
