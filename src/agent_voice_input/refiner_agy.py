@@ -1136,6 +1136,8 @@ class _AgyThreadState:
     audio_sec_total: float = 0.0
     last_used_mono: float = 0.0
     has_personal_history: bool = False
+    trimmed_ctx_chunks: int = 0
+    trimmed_ctx_chars: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def reset(self) -> str:
@@ -1150,6 +1152,8 @@ class _AgyThreadState:
         self.audio_sec_total = 0.0
         self.last_used_mono = 0.0
         self.has_personal_history = False
+        self.trimmed_ctx_chunks = 0
+        self.trimmed_ctx_chars = 0
         return old_cid
 
 
@@ -1748,6 +1752,7 @@ class _AgyRpcChannel:
 
     def check_tools_and_denial(self) -> None:
         if self.denied_calls:
+            self.emergency_kill = True
             raise _AgyRpcError(
                 "agy ACP permission denied",
                 source="denied",
@@ -1774,6 +1779,7 @@ class _AgyRpcChannel:
             if self.is_aborted():
                 raise _AgyRpcError("agy request cancelled", source="cancelled")
             if self.deadline - time.monotonic() <= 0:
+                self.check_tools_and_denial()
                 raise _AgyRpcError(
                     f"agy did not finish within {self.timeout_s:.1f}s", source="hard_timeout"
                 )
@@ -1787,6 +1793,7 @@ class _AgyRpcChannel:
                 write_fn=os.write,
             )
         except _os_compat.StdinPipeWriteError as exc:
+            self.check_tools_and_denial()
             self._raise_if_unsupported_iso_flags()
             raise _AgyRpcError(f"agy {exc}", source="protocol") from None
         if not wrote:
@@ -1893,6 +1900,7 @@ class _AgyRpcChannel:
                 raise _AgyRpcError("agy request cancelled", source="cancelled")
             rem = self.deadline - time.monotonic()
             if rem <= 0:
+                self.check_tools_and_denial()
                 raise _AgyRpcError(
                     f"agy did not finish within {self.timeout_s:.1f}s", source="hard_timeout"
                 )
@@ -2848,8 +2856,7 @@ class AgyRefiner(BaseRefiner):
 
         def _unwrap_rpc(resp_msg: Mapping[str, Any], method: str) -> Mapping[str, Any]:
             assert chan is not None
-            if method == "session/prompt":
-                chan.check_tools_and_denial()
+            chan.check_tools_and_denial()
             err_obj = resp_msg.get("error")
             if err_obj is not None:
                 if isinstance(err_obj, Mapping):
@@ -2937,6 +2944,8 @@ class AgyRefiner(BaseRefiner):
                             source=err_src,
                         )
                 raise _AgyRpcError(f"agy RPC error ({method}{code_bit})", source="status")
+            if method == "session/prompt":
+                _agy_check_filter_and_refusal(["".join(chan.text_chunks)])
             if "result" not in resp_msg:
                 raise _AgyRpcError(
                     f"agy malformed RPC response ({method}: missing result)",
@@ -4532,6 +4541,8 @@ class AgyRefiner(BaseRefiner):
                 prev_audio_sec = 0.0
                 prev_has_prior = False
                 prev_has_personal = False
+                prev_trimmed_chunks = 0
+                prev_trimmed_chars = 0
                 delta_blocks: list[str] = []
                 now_mono = float(self.clock_fn())
                 single_turn_over_limit = dur_s > _AGY_AUDIO_MAX_CUMULATIVE_SEC
@@ -4568,6 +4579,8 @@ class AgyRefiner(BaseRefiner):
                             prev_audio_sec = thread_state.audio_sec_total
                             prev_has_prior = thread_state.has_prior
                             prev_has_personal = thread_state.has_personal_history
+                            prev_trimmed_chunks = thread_state.trimmed_ctx_chunks
+                            prev_trimmed_chars = thread_state.trimmed_ctx_chars
                             delta_blocks = computed_delta
                         else:
                             _clear_audio_thread_state()
@@ -4688,6 +4701,8 @@ class AgyRefiner(BaseRefiner):
                     turn_has_personal = bool(seed_personal_blocks)
                     turn_ctx_chunks = context_chunks
                     turn_ctx_chars = context_chars
+                    turn_trimmed_chunks = 0
+                    turn_trimmed_chars = 0
                     if resume_cid:
                         tail_clean = (dynamic_tail or "").strip()
                         warm_parts = [*delta_blocks, *([tail_clean] if tail_clean else [])]
@@ -4750,6 +4765,12 @@ class AgyRefiner(BaseRefiner):
                                 )
                                 can_commit_sid = True
                                 turn_has_personal = prev_has_personal
+                                turn_ctx_chars = max(0, context_chars - prev_trimmed_chars)
+                                turn_ctx_chunks = max(0, context_chunks - prev_trimmed_chunks)
+                                if turn_ctx_chunks == 0 and turn_ctx_chars > 0:
+                                    turn_ctx_chunks = 1
+                                turn_trimmed_chunks = max(0, context_chunks - turn_ctx_chunks)
+                                turn_trimmed_chars = max(0, context_chars - turn_ctx_chars)
                             except _AgyRpcError as exc:
                                 if exc.source in ("filtered", "refusal"):
                                     _clear_audio_thread_state()
@@ -4777,6 +4798,8 @@ class AgyRefiner(BaseRefiner):
                             turn_ctx_chunks,
                             turn_ctx_chars,
                         ) = _run_cold_audio()
+                        turn_trimmed_chunks = max(0, context_chunks - turn_ctx_chunks)
+                        turn_trimmed_chars = max(0, context_chars - turn_ctx_chars)
                         resumed = False
                 except _AgyRpcError as exc:
                     if _is_aborted() or exc.source == "cancelled":
@@ -4892,12 +4915,26 @@ class AgyRefiner(BaseRefiner):
                 )
                 eff_model_out = res_mod or resolved_model_box[0] or requested_model
                 in_tok, cached_tok, out_tok, rsn_tok = usage
-
+                hit_secret = (
+                    bool(out_txt)
+                    and redact_secrets(
+                        out_txt, self.env, cfg=self.cfg, extra_secrets=secrets_tuple
+                    )
+                    != out_txt
+                ) or (
+                    bool(normalized)
+                    and redact_secrets(
+                        normalized, self.env, cfg=self.cfg, extra_secrets=secrets_tuple
+                    )
+                    != normalized
+                )
+                next_turns = (prev_turns + 1) if resumed else 1
+                next_audio_sec = (prev_audio_sec + dur_s) if resumed else dur_s
                 media_failed = bool(media_cleanup_failed_box[0])
-                post_aborted = _is_aborted()
-                if post_aborted:
-                    # Late local cancel / close observed after RPC response: never commit
-                    # the session and force worker teardown + cold cleanup in finally.
+
+                # Final commit-gate recheck runs strictly AFTER text normalization and
+                # redact_secrets() so late cancel, budget exhaustion, or worker loss never commits a SID.
+                if _is_aborted():
                     keep_worker = False
                     return _empty_asr(
                         retries=retries_used,
@@ -4914,21 +4951,6 @@ class AgyRefiner(BaseRefiner):
                     and (turn_worker_box[0] is None or live_w_commit is turn_worker_box[0])
                     and live_w_commit.is_alive()
                 )
-                hit_secret = (
-                    bool(out_txt)
-                    and redact_secrets(
-                        out_txt, self.env, cfg=self.cfg, extra_secrets=secrets_tuple
-                    )
-                    != out_txt
-                ) or (
-                    bool(normalized)
-                    and redact_secrets(
-                        normalized, self.env, cfg=self.cfg, extra_secrets=secrets_tuple
-                    )
-                    != normalized
-                )
-                next_turns = (prev_turns + 1) if resumed else 1
-                next_audio_sec = (prev_audio_sec + dur_s) if resumed else dur_s
 
                 committed_sid = ""
                 evicted_sids: set[str] = set()
@@ -4972,6 +4994,8 @@ class AgyRefiner(BaseRefiner):
                         thread_state.audio_sec_total = next_audio_sec
                         thread_state.last_used_mono = float(self.clock_fn())
                         thread_state.has_personal_history = turn_has_personal
+                        thread_state.trimmed_ctx_chunks = turn_trimmed_chunks
+                        thread_state.trimmed_ctx_chars = turn_trimmed_chars
                     elif sid:
                         # Rotated (>= 8 turns or >= 600s), stateless, empty, or static-trimmed -> hot-clean.
                         self._queue_retired_sid(sid)

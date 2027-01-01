@@ -1826,6 +1826,7 @@ class CodexCliAudioProvider(BaseAsrProvider):
     provider_name = "codex-cli"
     single_hop = True
     supports_general_history = True
+    reports_used_prior_session = True
     supports_deadline = True
     max_chunk_concurrency = 1
 
@@ -2004,6 +2005,7 @@ class AgyAudioProvider(BaseAsrProvider):
     provider_name = "agy"
     single_hop = True
     supports_general_history = True
+    reports_used_prior_session = True
     supports_deadline = True
     max_chunk_concurrency = 1
 

@@ -175,6 +175,9 @@ FAKE_AUDIO_AGY_SCRIPT = textwrap.dedent(
     def _maybe_send_permission(stage_name, sid_val, active_cfg):
         if active_cfg.get("permission_stage") != stage_name:
             return False
+        only_spawn = active_cfg.get("permission_only_spawn_idx")
+        if only_spawn is not None and spawn_idx != only_spawn:
+            return False
         _send({{
             "jsonrpc": "2.0",
             "id": 9001,
@@ -355,8 +358,11 @@ FAKE_AUDIO_AGY_SCRIPT = textwrap.dedent(
 
             block_marker = p_cfg.get("prompt_block_marker_path")
             if block_marker:
-                with open(block_marker, "w", encoding="utf-8") as fh:
+                tmp_marker = block_marker + "." + str(os.getpid()) + ".tmp"
+                with open(tmp_marker, "w", encoding="utf-8") as fh:
                     fh.write(json.dumps({{"sid": sid, "prompt_idx": p_idx, "uploaded_dir": uploaded_dir}}))
+                    fh.flush()
+                os.replace(tmp_marker, block_marker)
                 while sys.stdin.readline():
                     pass
                 break
@@ -1361,6 +1367,119 @@ class TestAgyAudioEndToEnd(unittest.TestCase):
                 finally:
                     prov.close()
 
+    def test_p0_1_permission_reject_write_error_never_retries_all_three_stages(self) -> None:
+        """P0-1 (R2): StdinPipeWriteError while writing permission rejection must stay non-retryable denied."""
+        wav = _make_wav_bytes(0.3)
+        real_write = _os_compat.StdinPipeWriter.write
+
+        def _fail_reject_write(self_writer, data: bytes, *args, **kwargs):
+            if b'"outcome"' in data:
+                raise _os_compat.StdinPipeWriteError("injected reject write failure")
+            return real_write(self_writer, data, *args, **kwargs)
+
+        for stage, extra_cfg in (
+            ("session/new", {}),
+            (
+                "session/set_config_option",
+                {"initial_model": "gemini-4-hydrogen", "models": ["gemini-4-hydrogen", "gemini-helium"]},
+            ),
+            ("session/prompt", {}),
+        ):
+            with tempfile.TemporaryDirectory(prefix="avi-agy-perm-werr-") as td:
+                harness = _FakeAgyHarness(
+                    Path(td),
+                    {
+                        **extra_cfg,
+                        "permission_stage": stage,
+                        "permission_only_spawn_idx": 1,
+                        "reply_text": "must never retry on second worker",
+                    },
+                )
+                prov = self._make_provider(harness, max_retries=2, timeout_sec=10.0)
+                try:
+                    with patch.object(_os_compat.StdinPipeWriter, "write", new=_fail_reject_write):
+                        with self.assertRaises(AsrError) as ctx:
+                            prov.transcribe(wav, AsrContext(mode="agent", session_key="cli:perm-werr"))
+                    self.assertEqual(ctx.exception.retry_kind, "never", stage)
+                    self.assertEqual(ctx.exception.retries_used, 0, stage)
+                    self.assertIn("permission denied", str(ctx.exception), stage)
+                    self.assertEqual(len(harness.spawns()), 1, f"stage={stage} retried on a new worker")
+                    self.assertIsNone(prov._engine._worker, stage)
+                    if stage in ("session/new", "session/set_config_option"):
+                        self.assertEqual(len(harness.rpc_events("session/prompt")), 0, stage)
+                    else:
+                        p_evs = harness.rpc_events("session/prompt")
+                        self.assertEqual(len(p_evs), 1, stage)
+                        self.assertFalse(Path(p_evs[0]["uploaded_dir"]).exists(), stage)
+                finally:
+                    prov.close()
+
+    def test_p0_2_streamed_filter_notice_with_malformed_prompt_result_never_retries(self) -> None:
+        """P0-2 (R2): Streamed filter notice + missing/null/false session/prompt result must never retry."""
+        wav = _make_wav_bytes(0.3)
+        for bad_res in (None, "__omit__", False):
+            # 1. Audio mode
+            with tempfile.TemporaryDirectory(prefix="avi-agy-flt-mal-a-") as td:
+                harness = _FakeAgyHarness(
+                    Path(td),
+                    {
+                        "reply_text": _AGY_FILTER_NOTICE,
+                        "prompt_result_override": bad_res,
+                        "per_prompt_overrides": {
+                            "2": {
+                                "reply_text": "must not retry",
+                                "prompt_result_override": {"stopReason": "end_turn"},
+                            }
+                        },
+                    },
+                )
+                prov = self._make_provider(harness, max_retries=2)
+                try:
+                    with self.assertRaises(AsrError) as ctx:
+                        prov.transcribe(wav, AsrContext(mode="agent", session_key="cli:flt-mal-a"))
+                    self.assertEqual(ctx.exception.retry_kind, "never", repr(bad_res))
+                    self.assertEqual(ctx.exception.retries_used, 0, repr(bad_res))
+                    self.assertIn("filter", str(ctx.exception).lower(), repr(bad_res))
+                    self.assertEqual(len(harness.rpc_events("session/prompt")), 1, repr(bad_res))
+                    self.assertEqual(len(harness.spawns()), 1, repr(bad_res))
+                    self.assertIsNone(prov._engine._worker, repr(bad_res))
+                    for st in prov._engine._threads.values():
+                        self.assertEqual(st.conversation_id, "")
+                finally:
+                    prov.close()
+
+            # 2. Text mode (AgyRefiner.refine)
+            with tempfile.TemporaryDirectory(prefix="avi-agy-flt-mal-t-") as td:
+                harness = _FakeAgyHarness(
+                    Path(td),
+                    {
+                        "models": ["gemini-4-hydrogen"],
+                        "reply_text": _AGY_FILTER_NOTICE,
+                        "prompt_result_override": bad_res,
+                        "per_prompt_overrides": {
+                            "2": {
+                                "reply_text": "must not retry",
+                                "prompt_result_override": {"stopReason": "end_turn"},
+                            }
+                        },
+                    },
+                )
+                cfg = Config(refiner=RefinerConfig(provider="agy", max_retries=2, include_git_status=False))
+                ref = AgyRefiner(cfg, env=harness.env, runtime_dir=harness.runtime_dir)
+                try:
+                    res = ref.refine("original draft text", session_key="cli:flt-mal-t")
+                    self.assertEqual(res.used_fallback, "asr_draft", repr(bad_res))
+                    self.assertEqual(res.text, "original draft text", repr(bad_res))
+                    self.assertEqual(res.retries, 0, repr(bad_res))
+                    self.assertIn("filter", res.warning.lower(), repr(bad_res))
+                    self.assertEqual(len(harness.rpc_events("session/prompt")), 1, repr(bad_res))
+                    self.assertEqual(len(harness.spawns()), 1, repr(bad_res))
+                    self.assertIsNone(ref._worker, repr(bad_res))
+                    for st in ref._threads.values():
+                        self.assertEqual(st.conversation_id, "")
+                finally:
+                    ref.close()
+
     def test_p0_2_streamed_text_cannot_mask_final_response_filter_notice(self) -> None:
         """P0-2: Non-empty streamed chunks must never mask an explicit filter notice in result.response."""
         wav = _make_wav_bytes(0.3)
@@ -1626,6 +1745,76 @@ class TestAgyAudioEndToEnd(unittest.TestCase):
             finally:
                 prov.close()
 
+    def test_p1_1_redact_secrets_cancel_and_budget_exhaustion_never_commit_sid(self) -> None:
+        """P1-1 (R2): Cancel or budget expiry during redact_secrets() must never commit or reuse the SID."""
+        import agent_voice_input.refiner_agy as refiner_agy_mod
+
+        wav = _make_wav_bytes(0.3)
+        real_redact = refiner_agy_mod.redact_secrets
+
+        # 1. Local cancel injected during redact_secrets() -> empty result, SID not committed/reused.
+        with tempfile.TemporaryDirectory(prefix="avi-agy-redcan-") as td:
+            harness = _FakeAgyHarness(Path(td), {"replies": ["redact cancel turn", "follow up clean"]})
+            prov = self._make_provider(harness, max_retries=0)
+            tok = CancelToken()
+            fired = [False]
+
+            def _cancel_in_redact(text: str, *args, **kwargs) -> str:
+                if not fired[0] and text == "redact cancel turn":
+                    fired[0] = True
+                    tok.cancel("user_cancel")
+                return real_redact(text, *args, **kwargs)
+
+            ctx = AsrContext(mode="agent", session_key="cli:redact-cancel")
+            try:
+                with patch.object(refiner_agy_mod, "redact_secrets", side_effect=_cancel_in_redact):
+                    res1 = prov.transcribe(wav, ctx, cancel_token=tok)
+                self.assertTrue(fired[0])
+                self.assertEqual(res1.text, "")
+                self.assertIsNone(prov._engine._worker)
+                for st in prov._engine._threads.values():
+                    self.assertEqual(st.conversation_id, "")
+
+                # Next turn must NOT reuse sess-1.
+                res2 = prov.transcribe(wav, ctx)
+                self.assertEqual(res2.text, "follow up clean")
+                p_evs = harness.rpc_events("session/prompt")
+                self.assertEqual([p["sid"] for p in p_evs], ["sess-1", "sess-2"])
+            finally:
+                prov.close()
+
+        # 2. Budget exhaustion injected during redact_secrets() -> SID not committed/reused.
+        with tempfile.TemporaryDirectory(prefix="avi-agy-redbgt-") as td:
+            now = [200.0]
+            harness = _FakeAgyHarness(Path(td), {"replies": ["redact budget turn", "follow up fresh"]})
+            prov = self._make_provider(harness, max_retries=0, timeout_sec=5.0, clock_fn=lambda: now[0])
+            prov._engine.wall_clock_fn = lambda: now[0]
+            fired_b = [False]
+
+            def _expire_in_redact(text: str, *args, **kwargs) -> str:
+                if not fired_b[0] and text == "redact budget turn":
+                    fired_b[0] = True
+                    now[0] += 10.0  # exceed overall_deadline during redaction
+                return real_redact(text, *args, **kwargs)
+
+            ctx = AsrContext(mode="agent", session_key="cli:redact-budget")
+            try:
+                with patch.object(refiner_agy_mod, "redact_secrets", side_effect=_expire_in_redact):
+                    res1 = prov.transcribe(wav, ctx)
+                self.assertTrue(fired_b[0])
+                self.assertEqual(res1.text, "redact budget turn")
+                self.assertIsNone(prov._engine._worker)
+                for st in prov._engine._threads.values():
+                    self.assertEqual(st.conversation_id, "")
+
+                # Next turn must open a fresh sess-2 rather than reusing sess-1.
+                res2 = prov.transcribe(wav, ctx)
+                self.assertEqual(res2.text, "follow up fresh")
+                p_evs = harness.rpc_events("session/prompt")
+                self.assertEqual([p["sid"] for p in p_evs], ["sess-1", "sess-2"])
+            finally:
+                prov.close()
+
     def test_p1_3_cumulative_and_single_clip_600s_boundaries(self) -> None:
         """P1-3: Verify 590+610, 310+310, exact 600s (300+300), and single 610s rotation rules."""
         wav = _make_wav_bytes(0.3)
@@ -1840,9 +2029,31 @@ class TestAgyAudioEndToEnd(unittest.TestCase):
                 self.assertIn("<session_reference_log", leading_sent)
                 self.assertNotIn("<prior_session_reference", leading_sent)
 
-                # 1b. Warm follow-up on the same session preserves logical delta watermark AND kept_prior=False.
+                # 1b. Warm follow-up on the same session preserves logical delta watermark,
+                #     kept_prior=False, AND cold-trimmed context stats without rebounding!
                 res_warm = prov.transcribe(wav, ctx_cut)
                 self.assertFalse(res_warm.used_prior_session)
+                self.assertEqual(res_warm.context_chunks, res_cut.context_chunks)
+                self.assertEqual(res_warm.context_chars, res_cut.context_chars)
+                self.assertLess(res_warm.context_chars, input_total_chars)
+                self.assertEqual(
+                    harness.rpc_events("session/prompt")[-1]["sid"],
+                    harness.rpc_events("session/prompt")[-2]["sid"],
+                )
+
+                # 1c. Warm follow-up with appended session delta grows stats by delta only (no rebound).
+                extra_turn = "\n\n[User] brand new appended warm turn"
+                sess_blk_grown = sess_blk[: -len(SESSION_REF_SUFFIX)] + extra_turn + SESSION_REF_SUFFIX
+                ctx_cut_grown = AsrContext(
+                    mode="agent",
+                    session_key="cli:p22-cut",
+                    single_hop_prepared=True,
+                    context_blocks=(prior_blk, sess_blk_grown),
+                )
+                res_warm_grown = prov.transcribe(wav, ctx_cut_grown)
+                self.assertFalse(res_warm_grown.used_prior_session)
+                self.assertEqual(res_warm_grown.context_chunks, 1)
+                self.assertEqual(res_warm_grown.context_chars, res_cut.context_chars + len(extra_turn))
                 self.assertEqual(
                     harness.rpc_events("session/prompt")[-1]["sid"],
                     harness.rpc_events("session/prompt")[-2]["sid"],
@@ -1855,6 +2066,27 @@ class TestAgyAudioEndToEnd(unittest.TestCase):
                 self.assertEqual(res_zero.context_chunks, 0)
                 self.assertEqual(res_zero.context_chars, 0)
 
+                # 2b. Warm follow-up after extreme cold trim keeps 0/0 with identical context,
+                #     and reflects only newly appended delta when session grows.
+                res_zero_warm = prov.transcribe(wav, ctx_zero)
+                self.assertFalse(res_zero_warm.used_prior_session)
+                self.assertEqual(res_zero_warm.context_chunks, 0)
+                self.assertEqual(res_zero_warm.context_chars, 0)
+
+                ctx_zero_grown = AsrContext(
+                    mode="agent",
+                    session_key="cli:p22-zero",
+                    single_hop_prepared=True,
+                    context_blocks=(prior_blk, sess_blk_grown),
+                )
+                res_zero_delta = prov.transcribe(wav, ctx_zero_grown)
+                self.assertFalse(res_zero_delta.used_prior_session)
+                self.assertEqual(res_zero_delta.context_chunks, 1)
+                self.assertEqual(res_zero_delta.context_chars, len(extra_turn))
+                res_zero_delta2 = prov.transcribe(wav, ctx_zero_grown)
+                self.assertEqual(res_zero_delta2.context_chunks, 1)
+                self.assertEqual(res_zero_delta2.context_chars, len(extra_turn))
+
                 # 3. Unconstrained cold budget (fresh session key): keeps both blocks -> used_prior=True, chunks=2, full chars.
                 res_full = prov.transcribe(wav, ctx_full)
                 self.assertTrue(res_full.used_prior_session)
@@ -1862,6 +2094,102 @@ class TestAgyAudioEndToEnd(unittest.TestCase):
                 self.assertEqual(res_full.context_chars, input_total_chars)
             finally:
                 prov.close()
+
+        # 4. Pipeline end-to-end: when agy drops candidate <prior_session_reference>,
+        #    PipelineResult.ctx_fallback must NOT be overwritten to "prior_session".
+        from agent_voice_input.session_ctx import SessionTracker
+
+        class _StaticZeroTurnTracker(SessionTracker):
+            def __init__(self, prior_chunk: str, prior_hw: list[str], *, home: Path) -> None:
+                super().__init__(home_dir=home, env={"HOME": str(home)})
+                self._p_chunk = prior_chunk
+                self._p_hw = prior_hw
+
+            @property
+            def last_route_evidence(self):
+                return type("_Ev", (), {"zero_turn_cli": "claude", "zero_turn_ambiguous": False})()
+
+            def sync_session(self, *args, **kwargs):
+                return None
+
+            def resolve_zero_turn_prior(self, *args, **kwargs):
+                return self._p_chunk, list(self._p_hw)
+
+            def build_workspace_hotwords(self, cwd: str):
+                del cwd
+                return []
+
+        with tempfile.TemporaryDirectory(prefix="avi-agy-p21-pipe-") as td:
+            root = Path(td)
+            repo = root / "proj"
+            repo.mkdir()
+            harness = _FakeAgyHarness(root, {"reply_text": "pipe prior test"})
+            cfg_pipe = Config(
+                asr=AsrConfig(provider="agy", max_retries=0),
+                refiner=RefinerConfig(provider="auto", cold_start_fallback="auto", include_git_status=False),
+            )
+            creds_pipe = resolve_credentials(cfg_pipe, env=harness.env)
+            win_cli = ForegroundWindow(process="Ghostty", title="claude", cwd=str(repo))
+            big_prior = "\n\n".join(f"[Speaker] prior turn {i} detail payload" for i in range(150))
+            wav_voiced = _make_wav_bytes(0.4)
+            tr_hw = _StaticZeroTurnTracker(big_prior, ["KestrelDB"], home=root / "home")
+            tr_only = _StaticZeroTurnTracker(big_prior, [], home=root / "home")
+            try:
+                # 4a. Dropped prior + prior hotwords -> ctx_fallback == "prior_hotwords"
+                with patch("agent_voice_input.refiner_agy._AGY_MAX_PROMPT_BYTES", 2000):
+                    r_hw = run_pipeline_once(
+                        wav_voiced,
+                        cfg=cfg_pipe,
+                        tracker=tr_hw,
+                        origin_window=win_cli,
+                        env=harness.env,
+                        runtime_dir=harness.runtime_dir,
+                        creds=creds_pipe,
+                        dry_run=True,
+                    )
+                self.assertTrue(r_hw.ok)
+                self.assertEqual(r_hw.ctx_fallback, "prior_hotwords")
+                self.assertIsNotNone(r_hw.asr)
+                assert r_hw.asr is not None
+                self.assertFalse(r_hw.asr.used_prior_session)
+
+                # 4b. Dropped prior + NO prior hotwords -> ctx_fallback == ""
+                with patch("agent_voice_input.refiner_agy._AGY_MAX_PROMPT_BYTES", 2000):
+                    r_none = run_pipeline_once(
+                        wav_voiced,
+                        cfg=cfg_pipe,
+                        tracker=tr_only,
+                        origin_window=win_cli,
+                        env=harness.env,
+                        runtime_dir=harness.runtime_dir,
+                        creds=creds_pipe,
+                        dry_run=True,
+                    )
+                self.assertTrue(r_none.ok)
+                self.assertEqual(r_none.ctx_fallback, "")
+                self.assertIsNotNone(r_none.asr)
+                assert r_none.asr is not None
+                self.assertFalse(r_none.asr.used_prior_session)
+
+                # 4c. Kept prior (unconstrained budget) -> ctx_fallback == "prior_session"
+                r_kept = run_pipeline_once(
+                    wav_voiced,
+                    cfg=cfg_pipe,
+                    tracker=tr_only,
+                    origin_window=win_cli,
+                    env=harness.env,
+                    runtime_dir=harness.runtime_dir,
+                    creds=creds_pipe,
+                    dry_run=True,
+                )
+                self.assertTrue(r_kept.ok)
+                self.assertEqual(r_kept.ctx_fallback, "prior_session")
+                self.assertIsNotNone(r_kept.asr)
+                assert r_kept.asr is not None
+                self.assertTrue(r_kept.asr.used_prior_session)
+            finally:
+                tr_hw.close()
+                tr_only.close()
 
     def test_p1_7_real_inflight_cancel_timeout_missing_sid_cross_chunk_secret_and_mixed_empty_chunks(self) -> None:
         """P1-7: Real in-flight cancel/timeout, missing/invalid SID, cross-chunk secret eviction, mixed empty chunks."""
@@ -1905,20 +2233,33 @@ class TestAgyAudioEndToEnd(unittest.TestCase):
                 prov.close()
 
         # 2. Real in-flight timeout raises AsrError, stops worker, releases lock & cleans media.
+        #    Prewarm worker + loaded session first so Turn 2 goes straight into session/prompt
+        #    without spawn/handshake latency, and unconditionally assert marker + cleanup.
         with tempfile.TemporaryDirectory(prefix="avi-agy-tmo-") as td:
             marker = Path(td) / "prompt_tmo.json"
-            harness = _FakeAgyHarness(Path(td), {"prompt_block_marker_path": str(marker)})
-            prov = self._make_provider(harness, max_retries=0, timeout_sec=0.4)
+            harness = _FakeAgyHarness(Path(td), {"reply_text": "prewarm ok"})
+            prov = self._make_provider(harness, max_retries=0, timeout_sec=15.0)
+            ctx_tmo_arg = AsrContext(mode="agent", session_key="cli:t1")
             try:
+                pre_res = prov.transcribe(wav, ctx_tmo_arg)
+                self.assertEqual(pre_res.text, "prewarm ok")
+                self.assertIsNotNone(prov._engine._worker)
+                self.assertEqual(len(harness.spawns()), 1)
+
+                harness.set_cfg({"prompt_block_marker_path": str(marker)})
                 with self.assertRaises(AsrError) as ctx_tmo:
-                    prov.transcribe(wav, AsrContext(mode="agent", session_key="cli:t1"))
+                    prov.transcribe(wav, ctx_tmo_arg, deadline=time.monotonic() + 0.8)
                 self.assertIn("timeout", ctx_tmo.exception.retry_reason)
                 self.assertIsNone(prov._engine._worker)
                 self.assertTrue(prov._engine._worker_lock.acquire(blocking=False))
                 prov._engine._worker_lock.release()
-                if marker.exists():
-                    meta = json.loads(marker.read_text(encoding="utf-8"))
-                    self.assertFalse(Path(meta["uploaded_dir"]).exists())
+                self.assertEqual(len(harness.spawns()), 1)
+                self.assertTrue(marker.exists(), "fake agy never entered session/prompt before timeout")
+                meta = json.loads(marker.read_text(encoding="utf-8"))
+                self.assertEqual(meta["prompt_idx"], 2)
+                self.assertEqual(meta["sid"], "sess-1")
+                self.assertTrue(meta["uploaded_dir"])
+                self.assertFalse(Path(meta["uploaded_dir"]).exists())
             finally:
                 prov.close()
 

@@ -825,6 +825,7 @@ class BaseAsrProvider:
     provider_name: str = "base"
     single_hop: bool = False
     supports_general_history: bool = False
+    reports_used_prior_session: bool = False
     max_chunk_sec: float | None = None
     max_chunk_concurrency: int | None = None
 

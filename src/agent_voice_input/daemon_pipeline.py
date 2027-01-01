@@ -1802,6 +1802,7 @@ def _make_pipeline_result(
     if st.eff_mode != "general":
         if (
             (refined is not None and getattr(refined, "used_prior_session", False))
+            or (st.asr_res is not None and getattr(st.asr_res, "used_prior_session", False))
             or st.ctx_fallback == "prior_session"
         ):
             eff_ctx_fb = "prior_session"
@@ -2171,6 +2172,7 @@ def _resolve_stage1_context(
     optional_soft_cap_sec: float = LOCAL_OPTIONAL_CONTEXT_SOFT_CAP_SEC,
     attach_single_hop: bool = False,
     attach_general_history: bool = False,
+    defer_single_hop_prior_fallback: bool = False,
     known_cwds_override: Sequence[str] | None = None,
     grokbot_origin_selection: GrokbotSelection | None = None,
     grokbot_origin_checked: bool = False,
@@ -2656,8 +2658,10 @@ def _resolve_stage1_context(
             allow_fast=eff_allow_fast,
         )
         _checkpoint()
-        if eff_mode != "general" and any(
-            b.startswith("<prior_session_reference") for b in asr_ctx.context_blocks
+        if (
+            eff_mode != "general"
+            and not defer_single_hop_prior_fallback
+            and any(b.startswith("<prior_session_reference") for b in asr_ctx.context_blocks)
         ):
             st.ctx_fallback = "prior_session"
     st.sync_ms = _elapsed_ms(t_sync0)
@@ -2823,6 +2827,9 @@ def _execute_stage1(
         attach_general_history=bool(
             _is_single_hop_asr_provider(eff_asr)
             and getattr(eff_asr, "supports_general_history", False)
+        ),
+        defer_single_hop_prior_fallback=bool(
+            getattr(eff_asr, "reports_used_prior_session", False)
         ),
         known_cwds_override=known_cwds_override,
         grokbot_origin_selection=grokbot_origin_sel,
