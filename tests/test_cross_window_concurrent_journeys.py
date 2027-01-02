@@ -3663,6 +3663,138 @@ class TestJourney11HealthcheckSeamRegressions(unittest.TestCase):
             finally:
                 d.close()
 
+    def test_g5_session_conflict_interleaved_with_focus_changed_and_8hex_uuidv4_alias_fifo(self) -> None:
+        """G5: Interleaved focus_changed (8-hex <-> UUIDv4 compatible slot) and same-surface session_conflict
+        (no zombie slot, no cross-session bleed, normal compatible FIFO slot still delivers on return).
+        """
+        uuid_v4 = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+        win_a_short = ForegroundWindow(
+            hwnd=501,
+            pid=5001,
+            process="Ghostty",
+            bundle_id="com.mitchellh.ghostty",
+            surface_id="surf-A",
+            title="claude [#a1b2c3d4] · repo",
+        )
+        win_a_full = ForegroundWindow(
+            hwnd=501,
+            pid=5001,
+            process="Ghostty",
+            bundle_id="com.mitchellh.ghostty",
+            surface_id="surf-A",
+            title=f"claude [#{uuid_v4}] · repo",
+        )
+        win_a_third_sess = ForegroundWindow(
+            hwnd=501,
+            pid=5001,
+            process="Ghostty",
+            bundle_id="com.mitchellh.ghostty",
+            surface_id="surf-A",
+            title="claude [#77776666] · repo",
+        )
+        win_a_other_sess = ForegroundWindow(
+            hwnd=501,
+            pid=5001,
+            process="Ghostty",
+            bundle_id="com.mitchellh.ghostty",
+            surface_id="surf-A",
+            title="claude [#99998888] · repo",
+        )
+        win_away = ForegroundWindow(
+            hwnd=602,
+            pid=6002,
+            process="Safari",
+            bundle_id="com.apple.Safari",
+            title="Docs",
+        )
+
+        class _ConflictAwareMacPlatform(StatefulSimulatedPlatform):
+            """Minimal local override distinguishing same-surface session switch as session_conflict."""
+
+            def deliver_text(self, text: str, seq_id: int, target_hwnd: int = 0, **kw) -> PasteOutcome:
+                origin = kw.get("origin_window")
+                if (
+                    not kw.get("clipboard_only")
+                    and origin is not None
+                    and self.fg.bundle_id == origin.bundle_id
+                    and self.fg.hwnd == origin.hwnd
+                    and self.fg.surface_id == origin.surface_id
+                    and origin.title != self.fg.title
+                    and "#99998888" in self.fg.title
+                ):
+                    with self._lock:
+                        fb_seq, consumed = self._write_persistent_fallback_locked(text)
+                        self._cond.notify_all()
+                        return PasteOutcome(
+                            False,
+                            True,
+                            "session_conflict",
+                            self.fg.process,
+                            used_clipboard_paste=False,
+                            clipboard_seq=fb_seq,
+                            shim_instance_id=self.shim_instance_id,
+                            paste_shortcut_seq=self.paste_shortcut_seq,
+                            consumed_fallback_ids=consumed,
+                        )
+                return super().deliver_text(text, seq_id, target_hwnd, **kw)
+
+        clock = _VirtualClock(mono_start=300.0)
+        plat = _ConflictAwareMacPlatform(platform_kind="macos", clock=clock, initial_fg=win_away)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = _make_daemon(td, plat, timeout_sec=120, clock=clock)
+            try:
+                # 1) Utterance 1 from 8-hex session while away -> focus_changed arms slot
+                t1 = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="live", origin_win=win_a_short)
+                out1 = d._deliver_for_utterance(t1, "utterance A1 short", win_a_short)
+                self.assertEqual(out1.reason, "focus_changed")
+                self.assertTrue(t1.deferred_armed)
+                self.assertEqual(d._deferred_paste.pending_count(), 1)
+
+                # 2) Utterance 2 from resumed full RFC 4122 UUIDv4 on same surface while still away ->
+                #    same_slot_queued forces clipboard_only anti-line-jump and merges into the SAME
+                #    compatible slot via 8-hex <-> UUIDv4 guard equivalence!
+                t2 = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="live", origin_win=win_a_full)
+                out2 = d._deliver_for_utterance(t2, "utterance A2 resumed", win_a_full)
+                self.assertEqual(out2.reason, "clipboard_only")
+                self.assertTrue(t2.deferred_armed)
+                self.assertEqual(d._deferred_paste.pending_count(), 2)
+                with d._deferred_paste._dp_lock:
+                    self.assertEqual(len(d._deferred_paste._slots), 1)
+
+                # 3) User returns to same Ghostty surface, now switched to unrelated session #99998888:
+                #    Utterance 3 from distinct session #77776666 (no queued slot) hits session_conflict ->
+                #    clipboard fallback ONLY, ZERO zombie slot, and #a1b2c3d4's 2-item slot stays intact!
+                plat.set_fg(win_a_other_sess)
+                t3 = _QueuedUtterance(seq_id=3, raw_wav=b"", audio_source="live", origin_win=win_a_third_sess)
+                out3 = d._deliver_for_utterance(t3, "utterance A3 conflicted", win_a_third_sess)
+                self.assertEqual(out3.reason, "session_conflict")
+                self.assertTrue(out3.clipboard and not out3.pasted)
+                self.assertFalse(t3.deferred_armed)
+                self.assertEqual(plat.clip_text, "utterance A3 conflicted")
+                self.assertEqual(d._deferred_paste.pending_count(), 2)
+
+                # Deterministic probe while foreground is on unrelated session #99998888:
+                # mailbox must NOT deliver A1/A2 into #99998888 and keeps both items safely queued!
+                probes_before = plat.probe_count
+                d._deferred_paste.wake()
+                self.assertTrue(plat.wait_for_probes(probes_before + 1, timeout=3.0))
+                self.assertEqual(plat.pasted_by_target, [])
+                self.assertEqual(d._deferred_paste.pending_count(), 2)
+
+                # 4) User switches Ghostty surface back to resumed UUIDv4 session ->
+                #    both A1 (8-hex) and A2 (UUIDv4) auto-paste in strict FIFO order; A3 never bleeds in!
+                plat.set_fg(win_a_full)
+                d._deferred_paste.wake()
+                self.assertTrue(plat.wait_for_pasted_count(2, timeout=3.0))
+                self.assertEqual(
+                    [t for _, _, t in plat.pasted_by_target],
+                    ["utterance A1 short", "utterance A2 resumed"],
+                )
+                self.assertEqual(d._deferred_paste.pending_count(), 0)
+            finally:
+                d.close()
+
 
 if __name__ == "__main__":
     unittest.main()

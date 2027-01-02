@@ -38,6 +38,7 @@ from agent_voice_input.config import (  # noqa: E402
     AsrConfig,
     AudioConfig,
     Config,
+    DeliveryConfig,
     HotkeyConfig,
     RefinerConfig,
 )
@@ -50,7 +51,7 @@ from agent_voice_input.daemon import (  # noqa: E402
 )
 from agent_voice_input.http_transport import CancelToken, HttpTransportError  # noqa: E402
 from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
-from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
+from agent_voice_input.platform_common import DeferredProbeResult, ForegroundWindow, PasteOutcome  # noqa: E402
 from agent_voice_input.refiner_core import BaseRefiner, RefinerResult  # noqa: E402
 from agent_voice_input.session_ctx import SessionTracker  # noqa: E402
 
@@ -81,15 +82,22 @@ def _wait_file(path: Path, *, timeout: float = 6.0, poll_sec: float = 0.01) -> b
 class _ScriptedPlatform:
     """Offline in-process platform double recording deliveries to a shared JSONL file."""
 
+    _deferred_platform_kind: str = "windows"
+
     def __init__(self, speech_wav: bytes, sync_dir: Path) -> None:
         self._speech_wav = speech_wav
         self._sync_dir = sync_dir
         self._deliveries_path = sync_dir / "deliveries.jsonl"
+        self._clipboard_path = sync_dir / "clipboard_writes.jsonl"
+        self._deferred_path = sync_dir / "deferred_deliveries.jsonl"
         self._lock = threading.Lock()
         self._rec_active = False
         self.last_audio_error = ""
         self._lost_cb: Callable[..., Any] | None = None
         self._recovered_cb: Callable[..., Any] | None = None
+
+    def is_shim_ok(self) -> bool:
+        return True
 
     def set_recorder_lost_callback(self, cb: Callable[..., Any] | None) -> None:
         self._lost_cb = cb
@@ -105,7 +113,12 @@ class _ScriptedPlatform:
         return True
 
     def get_foreground_window(self) -> ForegroundWindow:
-        return ForegroundWindow(hwnd=101, process="WindowsTerminal.exe", title="codex")
+        return ForegroundWindow(
+            hwnd=101,
+            pid=4242,
+            process="WindowsTerminal.exe",
+            title="codex [codex:#12345678]",
+        )
 
     def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
         return hint if (hint and hint.process) else self.get_foreground_window()
@@ -157,8 +170,9 @@ class _ScriptedPlatform:
         before_clipboard_write: Callable[[], None] | None = None,
         before_commit: Callable[[], bool] | None = None,
         same_window_verifier: object = None,
+        clipboard_only: bool = False,
     ) -> PasteOutcome:
-        del target_hwnd, origin_window, fallback_clipboard_text, suppress_beep
+        del target_hwnd, origin_window, fallback_clipboard_text, suppress_beep, same_window_verifier
         if is_cancelled is not None and is_cancelled():
             return PasteOutcome(False, False, "cancelled", "")
         if before_clipboard_write is not None:
@@ -167,6 +181,37 @@ class _ScriptedPlatform:
             return PasteOutcome(False, False, "cancelled", "")
         if before_commit is not None and not before_commit():
             return PasteOutcome(False, False, "cancelled", "")
+        if clipboard_only:
+            rec = json.dumps({"seq_id": seq_id, "text": text, "clipboard_only": True}, ensure_ascii=False) + "\n"
+            with self._lock:
+                with self._clipboard_path.open("a", encoding="utf-8") as fh:
+                    fh.write(rec)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            return PasteOutcome(
+                False,
+                True,
+                "clipboard_only",
+                "WindowsTerminal.exe",
+                used_clipboard_paste=False,
+                shim_instance_id=1,
+            )
+        if (self._sync_dir / f"focus_away_{seq_id}").exists():
+            rec = json.dumps({"seq_id": seq_id, "text": text, "reason": "focus_changed"}, ensure_ascii=False) + "\n"
+            with self._lock:
+                with self._deliveries_path.open("a", encoding="utf-8") as fh:
+                    fh.write(rec)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            return PasteOutcome(
+                False,
+                True,
+                "focus_changed",
+                "chrome.exe",
+                used_clipboard_paste=False,
+                clipboard_seq=700 + seq_id,
+                shim_instance_id=1,
+            )
         rec = json.dumps({"seq_id": seq_id, "text": text}, ensure_ascii=False) + "\n"
         with self._lock:
             with self._deliveries_path.open("a", encoding="utf-8") as fh:
@@ -174,6 +219,37 @@ class _ScriptedPlatform:
                 fh.flush()
                 os.fsync(fh.fileno())
         return PasteOutcome(True, True, "pasted", "WindowsTerminal.exe", used_clipboard_paste=True)
+
+    def deferred_paste_probe(self, shim_instance_id: int, **kwargs: Any) -> DeferredProbeResult | None:
+        del kwargs
+        if shim_instance_id != 1:
+            return None
+        return DeferredProbeResult(
+            hwnd=999,
+            app_pid=9999,
+            process="chrome.exe",
+            title="Away",
+            clipboard_seq=707,
+            app_instances=1,
+            current_fallback_id=707,
+        )
+
+    def deferred_paste_deliver(
+        self,
+        text: str,
+        origin_win: ForegroundWindow,
+        *,
+        seq_id: int,
+        **kwargs: Any,
+    ) -> tuple[str, bool]:
+        del origin_win, kwargs
+        rec = json.dumps({"seq_id": seq_id, "text": text}, ensure_ascii=False) + "\n"
+        with self._lock:
+            with self._deferred_path.open("a", encoding="utf-8") as fh:
+                fh.write(rec)
+                fh.flush()
+                os.fsync(fh.fileno())
+        return "pasted", True
 
     def close(self, *, deadline: float | None = None) -> None:
         pass
@@ -261,8 +337,13 @@ class _ScriptedRefiner(BaseRefiner):
                 _touch_marker(self._sync_dir, f"stage2_cancelled_{my_idx}", asr.text)
                 return RefinerResult(asr.text, "deepseek", "scripted-refiner", 1, "cancelled")
 
-            out_text = f"refined-{my_idx}:{asr.text}"
-            _touch_marker(self._sync_dir, f"stage2_done_{my_idx}", out_text)
+            if (self._sync_dir / f"secret_{my_idx}").exists():
+                out_text = "leak sk-proj-1234567890abcdefghijklmnop token"
+            elif (self._sync_dir / f"oversize_{my_idx}").exists():
+                out_text = "X" * (260 * 1024)
+            else:
+                out_text = f"refined-{my_idx}:{asr.text}"
+            _touch_marker(self._sync_dir, f"stage2_done_{my_idx}", f"len={len(out_text)}")
             return RefinerResult(out_text, "deepseek", "scripted-refiner", 2, "")
         finally:
             if cancel_token is not None:
@@ -287,6 +368,7 @@ def _run_daemon_child(runtime_dir: Path, sync_dir: Path) -> int:
         audio=AudioConfig(),
         asr=AsrConfig(provider="dashscope"),
         refiner=RefinerConfig(provider="deepseek"),
+        delivery=DeliveryConfig(deferred_paste_timeout_sec=120),
     )
     tracker = SessionTracker(env=child_env, runtime_dir=runtime_dir, proc_root=sync_dir / "empty_proc")
     daemon = VoiceInputDaemon(
@@ -508,6 +590,100 @@ class DaemonMultiprocessE2ETests(unittest.TestCase):
                 ["refined-1:draft-1", "refined-2:draft-2", "refined-4:draft-4"],
             )
 
+            # --- 3b (G3). Real CLI `copy-last` <-> Unix `control.sock` IPC E2E ---
+            cli_env = {
+                **os.environ,
+                "PYTHONPATH": str(SRC_ROOT),
+                "PYTHONWARNINGS": "error::ResourceWarning",
+                "HOME": str(sync_dir / "home"),
+                "XDG_RUNTIME_DIR": str(rt_dir),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+            }
+
+            def _run_copy_last(*cli_args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, "-W", "error::ResourceWarning", "-m", "agent_voice_input.cli", "copy-last", *cli_args],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    env=cli_env,
+                    timeout=15.0,
+                    check=False,
+                )
+
+            def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+                if not path.is_file():
+                    return []
+                return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+            # 3b-1: --list shows 3 slots (seq 4, 2, 1; cancelled seq 3 excluded), --print 2, and copy-last 1 clipboard write
+            p_list1 = _run_copy_last("--list")
+            self.assertEqual(p_list1.returncode, 0, f"stderr={p_list1.stderr!r}")
+            self.assertNotIn("ResourceWarning", p_list1.stderr)
+            list1_lines = [ln for ln in p_list1.stdout.splitlines() if ln.strip()]
+            self.assertEqual(len(list1_lines), 3, p_list1.stdout)
+            self.assertTrue(list1_lines[0].startswith("1. "))
+            self.assertTrue(list1_lines[2].startswith("3. "))
+
+            p_print2 = _run_copy_last("--print", "2")
+            self.assertEqual(p_print2.returncode, 0, f"stderr={p_print2.stderr!r}")
+            self.assertNotIn("ResourceWarning", p_print2.stderr)
+            self.assertEqual(p_print2.stdout.rstrip("\r\n"), "refined-2:draft-2")
+
+            p_copy1 = _run_copy_last("1")
+            self.assertEqual(p_copy1.returncode, 0, f"stdout={p_copy1.stdout!r} stderr={p_copy1.stderr!r}")
+            self.assertNotIn("ResourceWarning", p_copy1.stderr)
+            clip_rows = _read_jsonl(sync_dir / "clipboard_writes.jsonl")
+            self.assertEqual(len(clip_rows), 1)
+            self.assertEqual(clip_rows[0]["text"], "refined-4:draft-4")
+            self.assertTrue(clip_rows[0]["clipboard_only"])
+
+            # 3b-2: Secret (#5) + >256 KiB oversize (#6) tombstone slots prevent silent shifting & never leak secret
+            _touch_marker(sync_dir, "secret_5")
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_start"}, timeout_sec=4.0).get("ok"))
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_stop"}, timeout_sec=4.0).get("ok"))
+            self._wait_daemon_idle(rt_dir)
+
+            _touch_marker(sync_dir, "oversize_6")
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_start"}, timeout_sec=4.0).get("ok"))
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_stop"}, timeout_sec=4.0).get("ok"))
+            self._wait_daemon_idle(rt_dir)
+
+            p_list2 = _run_copy_last("--list")
+            self.assertEqual(p_list2.returncode, 0, p_list2.stderr)
+            self.assertIn("[oversized >256 KiB]", p_list2.stdout)
+            self.assertIn("[redacted]", p_list2.stdout)
+            self.assertNotIn("sk-proj-1234567890abcdefghijklmnop", p_list2.stdout)
+
+            p_tomb_over = _run_copy_last("1")
+            self.assertNotEqual(p_tomb_over.returncode, 0)
+            self.assertNotIn("ResourceWarning", p_tomb_over.stderr)
+            p_tomb_sec = _run_copy_last("--print", "2")
+            self.assertNotEqual(p_tomb_sec.returncode, 0)
+            self.assertNotIn("sk-proj-1234567890abcdefghijklmnop", p_tomb_sec.stdout + p_tomb_sec.stderr)
+            # Slot 3 still deterministically resolves to seq #4 (zero silent shift)
+            p_print3 = _run_copy_last("--print", "3")
+            self.assertEqual(p_print3.returncode, 0, p_print3.stderr)
+            self.assertEqual(p_print3.stdout.rstrip("\r\n"), "refined-4:draft-4")
+
+            # 3b-3: focus_changed utterance (#7) arms PendingDeliveryMailbox -> real CLI `copy-last 1` writes clipboard & disarms slot
+            _touch_marker(sync_dir, "focus_away_7")
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_start"}, timeout_sec=4.0).get("ok"))
+            self.assertTrue(send_control_command(rt_dir, {"cmd": "rec_stop"}, timeout_sec=4.0).get("ok"))
+            st_armed = self._wait_daemon_idle(rt_dir)
+            last7 = st_armed.get("last_result") if isinstance(st_armed.get("last_result"), dict) else {}
+            self.assertEqual(last7.get("seq_id"), 7, last7)
+            self.assertIs(last7.get("deferred_armed"), True, last7)
+
+            p_copy_disarm = _run_copy_last("1")
+            self.assertEqual(p_copy_disarm.returncode, 0, f"stderr={p_copy_disarm.stderr!r}")
+            self.assertNotIn("ResourceWarning", p_copy_disarm.stderr)
+            clip_rows2 = _read_jsonl(sync_dir / "clipboard_writes.jsonl")
+            self.assertEqual(len(clip_rows2), 2)
+            self.assertEqual(clip_rows2[-1]["text"], "refined-7:draft-7")
+            self.assertEqual(_read_jsonl(sync_dir / "deferred_deliveries.jsonl"), [])
+
             # --- 4. Single-instance daemon.lock mutex, graceful shutdown handoff, and relaunch ---
             proc_dup = self._spawn_daemon(rt_dir, sync_dir)
             dup_rc = proc_dup.wait(timeout=6.0)
@@ -531,6 +707,9 @@ class DaemonMultiprocessE2ETests(unittest.TestCase):
             old_pid = proc1.pid
             proc1 = None
             self.assertEqual(rc1, 0, f"daemon #1 shutdown rc={rc1}, stderr={err1!r}")
+            self.assertIn("deferred_paste armed (seq=7,", err1)
+            self.assertIn("deferred_paste disarmed (seq=7, reason=copy_last)", err1)
+            self.assertNotIn("ResourceWarning", err1)
             self.assertFalse((rt_dir / "control.sock").exists())
             self.assertFalse((rt_dir / "daemon.pid").exists())
             lock_file = rt_dir / "daemon.lock"

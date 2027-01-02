@@ -29,7 +29,7 @@ from agent_voice_input.asr_providers import (  # noqa: E402
     AgyAudioProvider,
     create_asr_provider,
 )
-from agent_voice_input.audio_proc import AudioError, SINGLE_HOP_MAX_CHUNK_SEC, pack_pcm16_mono_wav  # noqa: E402
+from agent_voice_input.audio_proc import AudioError, SINGLE_HOP_MAX_CHUNK_SEC, list_failed_audios, pack_pcm16_mono_wav  # noqa: E402
 from agent_voice_input.cancel import CancelToken, OperationCancelled  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     ASR_AUTO_PRIORITY,
@@ -53,7 +53,7 @@ from agent_voice_input.config import (  # noqa: E402
     resolve_oauth_auth_dir,
     select_asr_provider,
 )
-from agent_voice_input.daemon import VoiceInputDaemon  # noqa: E402
+from agent_voice_input.daemon import VoiceInputDaemon, _QueuedUtterance  # noqa: E402
 from agent_voice_input.daemon_pipeline import _transcribe_wav_chunks, run_pipeline_once  # noqa: E402
 from agent_voice_input.general_history import GeneralHistoryStore  # noqa: E402
 from agent_voice_input.hotwords import resolve_personal_hotwords_path  # noqa: E402
@@ -2841,6 +2841,282 @@ class TestAgyAudioPipelineAndCli(unittest.TestCase):
         self.assertFalse(_is_codex_cli_single_hop_asr(cfg_default, None, resolved_asr_provider="agy"))
         self.assertFalse(_is_local_cli_single_hop_asr(cfg_default, None, resolved_asr_provider="gemini"))
         self.assertFalse(_is_local_cli_single_hop_asr(cfg_default, None, resolved_asr_provider=""))
+
+    def test_agy_single_hop_daemon_multi_turn_rotation_cancel_retry_copy_last_and_restart_two_stage_history(
+        self,
+    ) -> None:
+        """G2: Single-hop agy daemon multi-turn reuse/8-turn rotation/.user_uploaded/ cleanup/cancel/retry/copy-last,
+        followed by config-restart switch to two-stage agy refiner seamlessly inheriting persisted general_history.
+        """
+        from agent_voice_input.asr_base import BaseAsrProvider
+
+        wav = _make_wav_bytes(0.4)
+        now = [2000.0]
+
+        def _clock() -> float:
+            return now[0]
+
+        class _JourneyPlatform:
+            def __init__(self, win: ForegroundWindow) -> None:
+                self._win = win
+                self.pasted: list[str] = []
+                self.clipboard_only: list[str] = []
+
+            def is_shim_ok(self) -> bool:
+                return True
+
+            def get_foreground_window(self) -> ForegroundWindow:
+                return self._win
+
+            def resolve_foreground_window(self, hint: ForegroundWindow | None = None) -> ForegroundWindow:
+                return hint if (hint and hint.process) else self._win
+
+            def deliver_text(self, text: str, **kwargs) -> PasteOutcome:
+                if kwargs.get("clipboard_only"):
+                    self.clipboard_only.append(text)
+                    return PasteOutcome(False, True, "clipboard_only", self._win.process, used_clipboard_paste=False)
+                self.pasted.append(text)
+                return PasteOutcome(True, True, "ok", self._win.process, used_clipboard_paste=True)
+
+            def hud(self, *args, **kwargs) -> None:
+                pass
+
+            def beep(self, *args, **kwargs) -> None:
+                pass
+
+            def close(self, deadline=None) -> None:
+                del deadline
+
+        def _enqueue_and_wait(
+            daemon: VoiceInputDaemon,
+            raw_wav: bytes,
+            *,
+            seq_id: int,
+            win: ForegroundWindow,
+            audio_source: str = "live",
+        ) -> _QueuedUtterance:
+            task = _QueuedUtterance(
+                seq_id=seq_id,
+                raw_wav=raw_wav,
+                audio_source=audio_source,
+                origin_win=win,
+                enqueued_ts=daemon.clock_fn(),
+                cancel_token=CancelToken(),
+            )
+            with daemon._commit_cv:
+                daemon._enqueue_utterance_locked(task)
+                done = daemon._commit_cv.wait_for(lambda: task.commit_done, timeout=15.0)
+            self.assertTrue(done, f"daemon turn seq_id={seq_id} timed out")
+            with daemon._hud_lock:
+                pass
+            return task
+
+        with tempfile.TemporaryDirectory(prefix="avi-g2-agy-journey-") as td:
+            root = Path(td)
+            replies = [f"sh-turn-{i}" for i in range(1, _AGY_AUDIO_MAX_TURNS + 2)]
+            block_marker = root / "turn10_blocked.json"
+            harness = _FakeAgyHarness(
+                root,
+                {
+                    "replies": replies,
+                    "per_prompt_overrides": {
+                        "10": {"prompt_block_marker_path": str(block_marker)},
+                        "11": {"auth_error": True},
+                    },
+                },
+            )
+            _assert_env_hermetic(self, root, harness.env)
+            win = ForegroundWindow(process="Notes", title="Scratch", hwnd=42, bundle_id="com.apple.Notes")
+
+            # --- Phase 1: Single-hop agy VoiceInputDaemon ---
+            cfg_sh = Config(
+                asr=AsrConfig(provider="agy"),
+                refiner=RefinerConfig(
+                    provider="auto",
+                    general_history=GeneralHistoryConfig(enabled=True, scope="global", persist="always"),
+                ),
+            )
+            creds_sh = resolve_credentials(cfg_sh, env=harness.env)
+            plat1 = _JourneyPlatform(win)
+            asr_sh = create_asr_provider(cfg_sh, creds_sh, env=harness.env, runtime_dir=harness.runtime_dir)
+            self.assertIsInstance(asr_sh, AgyAudioProvider)
+            asr_sh._engine.clock_fn = _clock
+            asr_sh._engine.wall_clock_fn = _clock
+
+            d1 = VoiceInputDaemon(
+                cfg_sh,
+                platform=plat1,
+                asr_provider=asr_sh,
+                env=harness.env,
+                runtime_dir=harness.runtime_dir,
+                clock_fn=_clock,
+                paste_settle_sec=0.0,
+            )
+            iso_root_1: Path | None = None
+            try:
+                self.assertIsInstance(d1.refiner, NoopRefiner)
+                self.assertTrue(d1._startup_general_history_after_lock())
+
+                # Turns 1..9: turns 1..8 reuse same :audio session with per-turn .user_uploaded/ cleanup;
+                # turn 8 triggers 8-turn rotation & hot-clean; turn 9 opens sess-2 on the same warm worker.
+                for idx in range(1, _AGY_AUDIO_MAX_TURNS + 2):
+                    now[0] += 5.0
+                    _enqueue_and_wait(d1, wav, seq_id=idx, win=win)
+                    self.assertEqual(plat1.pasted[-1], f"sh-turn-{idx}")
+                    p_ev = harness.rpc_events("session/prompt")[-1]
+                    up_dir = Path(p_ev["uploaded_dir"])
+                    if idx < _AGY_AUDIO_MAX_TURNS:
+                        self.assertTrue(up_dir.is_dir())
+                        self.assertEqual(list(up_dir.iterdir()), [])
+                    elif idx == _AGY_AUDIO_MAX_TURNS:
+                        self.assertFalse(up_dir.exists())
+
+                p_evs_9 = harness.rpc_events("session/prompt")
+                self.assertEqual(len({e["sid"] for e in p_evs_9[:_AGY_AUDIO_MAX_TURNS]}), 1)
+                self.assertNotEqual(p_evs_9[_AGY_AUDIO_MAX_TURNS]["sid"], p_evs_9[0]["sid"])
+                self.assertEqual(len(harness.rpc_events("session/close")), 1)
+                self.assertEqual(len(harness.spawns()), 1)
+                # Turn 9 cold-seeded <personal_dictation_log> with earlier single-hop turns!
+                t9_text = "\n".join(str(it.get("text") or "") for it in p_evs_9[8]["items"] if it.get("type") == "text")
+                self.assertIn("<personal_dictation_log", t9_text)
+                self.assertIn("sh-turn-1", t9_text)
+
+                # Turn 10: real in-flight cancel via deterministic block marker -> not committed to general_history, WAV stashed
+                now[0] += 5.0
+                task10 = _QueuedUtterance(
+                    seq_id=10,
+                    raw_wav=wav,
+                    audio_source="live",
+                    origin_win=win,
+                    enqueued_ts=_clock(),
+                    cancel_token=CancelToken(),
+                )
+                with d1._commit_cv:
+                    d1._enqueue_utterance_locked(task10)
+                wait_dl = time.monotonic() + 10.0
+                while time.monotonic() < wait_dl and not block_marker.is_file():
+                    time.sleep(0.01)
+                self.assertTrue(block_marker.is_file(), "turn 10 never reached fake agy session/prompt")
+                cancel_resp = d1.handle_control({"cmd": "cancel"})
+                self.assertTrue(cancel_resp.get("ok"), cancel_resp)
+                with d1._commit_cv:
+                    self.assertTrue(d1._commit_cv.wait_for(lambda: task10.commit_done, timeout=15.0))
+                self.assertEqual((d1.last_result or {}).get("skipped_reason"), "cancelled")
+                failed_after_cancel = list_failed_audios(harness.runtime_dir)
+                self.assertGreaterEqual(len(failed_after_cancel), 1)
+                self.assertEqual(len(plat1.pasted), 9)
+
+                # Turn 11: auth error -> recoverable failure stashed, NOT committed to general_history
+                now[0] += 5.0
+                _enqueue_and_wait(d1, wav, seq_id=11, win=win)
+                self.assertFalse((d1.last_result or {}).get("ok"))
+                self.assertEqual(len(plat1.pasted), 9)
+                failed_after_err = list_failed_audios(harness.runtime_dir)
+                self.assertGreaterEqual(len(failed_after_err), 2)
+
+                # copy-last 1 recovers latest delivered turn ("sh-turn-9") without shifting onto cancelled/failed turns
+                cl_resp = d1.handle_control({"cmd": "copy_last", "index": 1})
+                self.assertTrue(cl_resp.get("ok"), cl_resp)
+                self.assertEqual(plat1.clipboard_only, ["sh-turn-9"])
+
+                # retry stashed failed WAV after error clears -> recovers cleanly via single-hop agy
+                harness.set_cfg({"reply_text": "sh-retry-recovered"})
+                retry_res = run_pipeline_once(
+                    failed_after_err[0],
+                    cfg=cfg_sh,
+                    asr_provider=d1.asr_provider,
+                    refiner=d1.refiner,
+                    origin_window=win,
+                    env=harness.env,
+                    runtime_dir=harness.runtime_dir,
+                    creds=creds_sh,
+                    audio_source="retry",
+                    dry_run=True,
+                )
+                self.assertTrue(retry_res.ok)
+                self.assertEqual(retry_res.final_text, "sh-retry-recovered")
+
+                iso_root_1 = asr_sh._engine._get_iso_root()
+            finally:
+                d1.close()
+
+            if iso_root_1 is not None:
+                self.assertFalse(iso_root_1.exists())
+
+            hist_path = harness.app_home / "general" / "history.json"
+            self.assertTrue(hist_path.is_file(), "single-hop agy must persist general/history.json")
+            persisted_raw = hist_path.read_text(encoding="utf-8")
+            self.assertIn("sh-turn-1", persisted_raw)
+            self.assertIn("sh-turn-9", persisted_raw)
+            self.assertNotIn("sh-retry-recovered", persisted_raw)
+
+            # --- Phase 2: Config-restart switch to two-stage (stub Stage 1 ASR + real AgyRefiner) ---
+            class _StubTwoStageAsr(BaseAsrProvider):
+                provider_name = "openrouter"
+
+                def __init__(self) -> None:
+                    pass
+
+                def transcribe(self, wav_bytes: bytes, context: AsrContext | None = None, **kwargs) -> AsrResult:
+                    del wav_bytes, context, kwargs
+                    return AsrResult(text="two stage raw draft", provider="openrouter", model="stt-stub", latency_ms=5)
+
+            harness.set_cfg({"write_uploaded_file": False, "reply_text": "two-stage-refined-final"})
+            cfg_2stage = Config(
+                asr=AsrConfig(provider="openrouter"),
+                refiner=RefinerConfig(
+                    provider="agy",
+                    general_history=GeneralHistoryConfig(enabled=True, scope="global", persist="always"),
+                ),
+            )
+            creds_2stage = resolve_credentials(cfg_2stage, env=harness.env)
+            plat2 = _JourneyPlatform(win)
+            ref_agy = AgyRefiner(
+                cfg_2stage,
+                creds_2stage,
+                env=harness.env,
+                runtime_dir=harness.runtime_dir,
+                clock_fn=_clock,
+                wall_clock_fn=_clock,
+            )
+            d2 = VoiceInputDaemon(
+                cfg_2stage,
+                platform=plat2,
+                asr_provider=_StubTwoStageAsr(),
+                refiner=ref_agy,
+                env=harness.env,
+                runtime_dir=harness.runtime_dir,
+                clock_fn=_clock,
+                paste_settle_sec=0.0,
+            )
+            try:
+                self.assertEqual(d2._compute_recent_receiver_identity_locked(), ("agy", "", ""))
+                self.assertTrue(d2._startup_general_history_after_lock())
+                loaded_chunks = d2.general_history.snapshot(process=win.process, bundle_id=win.bundle_id)
+                loaded_txt = "\n".join(loaded_chunks)
+                self.assertIn("sh-turn-1", loaded_txt)
+                self.assertIn("sh-turn-9", loaded_txt)
+
+                prompts_before_2stage = len(harness.rpc_events("session/prompt"))
+                now[0] += 5.0
+                _enqueue_and_wait(d2, wav, seq_id=1, win=win)
+                self.assertEqual(plat2.pasted, ["two-stage-refined-final"])
+
+                p_evs_after = harness.rpc_events("session/prompt")
+                self.assertEqual(len(p_evs_after), prompts_before_2stage + 1)
+                stage2_prompt_text = "\n".join(
+                    str(it.get("text") or "")
+                    for it in p_evs_after[-1]["items"]
+                    if it.get("type") == "text"
+                )
+                self.assertIn("<personal_dictation_log", stage2_prompt_text)
+                self.assertIn("sh-turn-1", stage2_prompt_text)
+            finally:
+                d2.close()
+
+            final_persisted = hist_path.read_text(encoding="utf-8")
+            self.assertIn("sh-turn-1", final_persisted)
+            self.assertIn("two-stage-refined-final", final_persisted)
 
 
 if __name__ == "__main__":

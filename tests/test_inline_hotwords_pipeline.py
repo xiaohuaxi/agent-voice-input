@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import struct
 import sys
 import tempfile
@@ -33,6 +34,7 @@ from agent_voice_input.asr_providers import (  # noqa: E402
 from agent_voice_input.cancel import CancelToken  # noqa: E402
 from agent_voice_input.config import (  # noqa: E402
     ArchiveConfig,
+    AsrConfig,
     Config,
     GeneralHistoryConfig,
     HotwordsConfig,
@@ -4529,6 +4531,145 @@ class TestDaemonAndCliEndToEnd(unittest.TestCase):
                 )
                 for secret_lbl in ("FooBar", "富吧", "Baz", "Other", "热词指令冲突", "别名/词条冲突未改"):
                     self.assertNotIn(secret_lbl, combined)
+            finally:
+                daemon.stop()
+                ref.close()
+
+    def test_personal_hotwords_hot_reload_multi_turn_stage1_stage2_and_cache_stability(self) -> None:
+        """G1: Multi-turn daemon journey verifying personal.txt hot-reload via inline edit & external os.utime advance."""
+        with tempfile.TemporaryDirectory(prefix="avi-g1-hw-reload-") as td:
+            home = Path(td)
+            env = _env_for_home(home)
+            app_dir = Path(env["AGENT_VOICE_INPUT_HOME"])
+            rt_dir = Path(env["AGENT_VOICE_INPUT_RUNTIME_DIR"])
+            hw_dir = app_dir / "hotwords"
+            hw_dir.mkdir(parents=True, exist_ok=True)
+            rt_dir.mkdir(parents=True, exist_ok=True)
+
+            personal = hw_dir / "personal.txt"
+            personal.write_text("InitialTermAlpha <- 初始阿尔法\n", encoding="utf-8")
+
+            captured_asr_hotwords: list[tuple[str, ...]] = []
+            captured_stage2_vocab_blocks: list[str] = []
+
+            class _CapturingAsr(BaseAsrProvider):
+                provider_name = "openrouter"
+
+                def __init__(self, drafts: list[str]) -> None:
+                    self._drafts = list(drafts)
+                    self._idx = 0
+
+                def transcribe(
+                    self,
+                    wav_bytes: bytes,
+                    context: AsrContext | None = None,
+                    is_cancelled=None,
+                    cancel_token=None,
+                ) -> AsrResult:
+                    del wav_bytes, is_cancelled, cancel_token
+                    hw_items = tuple(context.hotwords) if (context and context.hotwords) else ()
+                    captured_asr_hotwords.append(hw_items)
+                    text = self._drafts[min(self._idx, len(self._drafts) - 1)]
+                    self._idx += 1
+                    return AsrResult(text=text, provider="openrouter", model="stt-stub", latency_ms=5)
+
+            turn_idx = {"n": 0}
+
+            def _extract_block0_vocab(body: dict[str, Any]) -> str:
+                for msg in body.get("input") or []:
+                    if not isinstance(msg, dict) or msg.get("role") != "developer":
+                        continue
+                    content = msg.get("content")
+                    if isinstance(content, str) and "<vocabulary_hints" in content:
+                        return content
+                    if isinstance(content, list):
+                        for part in content:
+                            if isinstance(part, dict):
+                                txt = str(part.get("text") or "")
+                                if "<vocabulary_hints" in txt:
+                                    return txt
+                return ""
+
+            def _responder(body: dict[str, Any]) -> str:
+                captured_stage2_vocab_blocks.append(_extract_block0_vocab(body))
+                i = turn_idx["n"]
+                turn_idx["n"] += 1
+                if i == 2:
+                    return _ops_tag({"op": "add_term", "term": "VoiceAddedTerm"})
+                return f"refined-turn-{i + 1}"
+
+            cfg = Config(
+                asr=AsrConfig(provider="openrouter"),
+                refiner=RefinerConfig(provider="openai", api="responses", max_retries=1),
+                hotwords=HotwordsConfig(inline_commands=True),
+            )
+            win = ForegroundWindow(hwnd=11, process="Notes", bundle_id="com.apple.Notes", title="Scratch")
+            plat = _ScriptedPlatform(win)
+            asr = _CapturingAsr(
+                [
+                    "turn one normal speech",
+                    "turn two unchanged hotwords",
+                    "把 VoiceAddedTerm 加到热词库",
+                    "turn four after inline add",
+                    "turn five after external edit",
+                ]
+            )
+            ref = self._make_responses_refiner(cfg, env, _responder)
+            daemon = VoiceInputDaemon(
+                cfg,
+                env=env,
+                platform=plat,
+                asr_provider=asr,
+                refiner=ref,
+                runtime_dir=rt_dir,
+            )
+            wav = _make_voiced_wav()
+            try:
+                # Turn 1: initial personal.txt projected to both Stage 1 keyterms and Stage 2 Block 0
+                _run_daemon_turn(daemon, wav, seq_id=1, win=win)
+                self.assertIn("InitialTermAlpha", captured_asr_hotwords[0])
+                self.assertNotIn("VoiceAddedTerm", captured_asr_hotwords[0])
+                self.assertNotIn("ExternalReloadTerm", captured_asr_hotwords[0])
+                self.assertIn("InitialTermAlpha (ASR has misheard as: 初始阿尔法)", captured_stage2_vocab_blocks[0])
+
+                # Turn 2: unchanged personal.txt keeps byte-identical Block 0 (prefix-cache stability)
+                _run_daemon_turn(daemon, wav, seq_id=2, win=win)
+                self.assertEqual(captured_stage2_vocab_blocks[1], captured_stage2_vocab_blocks[0])
+                self.assertEqual(captured_asr_hotwords[1], captured_asr_hotwords[0])
+
+                # Turn 3: inline voice command atomically adds VoiceAddedTerm to personal.txt
+                _run_daemon_turn(daemon, wav, seq_id=3, win=win)
+                self.assertIn("VoiceAddedTerm", personal.read_text(encoding="utf-8"))
+
+                # Turn 4: next turn automatically hot-reloads VoiceAddedTerm into both Stage 1 & Stage 2
+                _run_daemon_turn(daemon, wav, seq_id=4, win=win)
+                self.assertIn("VoiceAddedTerm", captured_asr_hotwords[3])
+                self.assertIn("InitialTermAlpha", captured_asr_hotwords[3])
+                self.assertIn("VoiceAddedTerm", captured_stage2_vocab_blocks[3])
+                self.assertIn("InitialTermAlpha (ASR has misheard as: 初始阿尔法)", captured_stage2_vocab_blocks[3])
+
+                # External edit to personal.txt + explicit os.utime advance (zero sleep)
+                updated_content = (
+                    personal.read_text(encoding="utf-8").rstrip("\n")
+                    + "\nExternalReloadTerm <- 外部热载词\n"
+                )
+                prev_mtime = personal.stat().st_mtime
+                personal.write_text(updated_content, encoding="utf-8")
+                bumped_mtime = prev_mtime + 10.0
+                os.utime(personal, (bumped_mtime, bumped_mtime))
+
+                # Turn 5: daemon automatically hot-reloads external edit on the next utterance
+                _run_daemon_turn(daemon, wav, seq_id=5, win=win)
+                self.assertIn("ExternalReloadTerm", captured_asr_hotwords[4])
+                self.assertIn("VoiceAddedTerm", captured_asr_hotwords[4])
+                self.assertIn("ExternalReloadTerm (ASR has misheard as: 外部热载词)", captured_stage2_vocab_blocks[4])
+                self.assertIn("VoiceAddedTerm", captured_stage2_vocab_blocks[4])
+                self.assertIn("InitialTermAlpha (ASR has misheard as: 初始阿尔法)", captured_stage2_vocab_blocks[4])
+
+                st_resp = daemon.handle_control({"cmd": "status"})
+                hw_st = st_resp.get("hotwords") or {}
+                self.assertEqual(hw_st.get("total"), 3)
+                self.assertEqual(hw_st.get("kept"), 3)
             finally:
                 daemon.stop()
                 ref.close()
