@@ -7,10 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.1] - 2027-01-02
+
 ### Changed
-- **CLI explainability polish (`diagnose.py`, `cli_common.py`, `cli_doctor.py`)**:
-  - Expanded human-readable `diagnose` Markdown output with plaintext-free, allowlisted explanations and `agent-voice-input hotwords` CLI remediation hints for every `inline_hotword_reasons` code (while preserving compact single-line `status --history` rows and keeping `--json` schemas unchanged).
+- **CLI explainability polish & non-UTF-8 stdout safety (`diagnose.py`, `cli_common.py`, `cli_doctor.py`)**:
+  - Expanded human-readable `diagnose` Markdown output with plaintext-free, allowlisted explanations and real-parser-verified `agent-voice-input hotwords` CLI remediation hints for every `inline_hotword_reasons` code (while preserving compact single-line `status --history` rows and keeping `--json` schemas unchanged), and guarded `diagnose` stdout writes against non-UTF-8 encodings (`cp1252`/ASCII) without crashing.
   - Explicitly noted that inline voice hotwords are disabled in `status` and `doctor` single-hop ASR refiner-bypassed summaries (`codex-cli`, `agy`, and cloud single-hop passthrough) without touching `prompts.py`, `inline_hotwords.py`, `hud.py`, `daemon.py`, or native shims.
+- **Lock-order contract docs, single-hop predicate deduplication & doc baseline sync (`refiner_agy.py`, `daemon_pipeline.py`, `docs/architecture/refiner-and-caching.md`, `docs/verification.md`, `ROADMAP.md`)**:
+  - Documented `AgyRefiner` lock ordering in code and architecture docs, deduplicated single-hop pipeline predicates in `daemon_pipeline.py`, and synchronized test-suite baseline references across docs.
+- **Everyday journey offline tests (`tests/test_inline_hotwords_pipeline.py`, `tests/test_agy_audio.py`, `tests/test_daemon_multiprocess_e2e.py`, `tests/test_cross_window_concurrent_journeys.py`, `tests/test_diagnose.py`)**:
+  - Added offline journey coverage for personal hotwords live reload, `agy` single-hop and two-stage `general_history` interoperability, `copy-last` IPC flows, cross-window `session_conflict` / `focus_changed` delivery paths, and strict CLI-parser verification of `diagnose` hotword remediation examples.
 
 ## [0.36.0] - 2027-01-02
 
