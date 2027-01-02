@@ -14,7 +14,6 @@
 
 | # | 议题 | 待拍板的核心取舍 | 当前状态 |
 | --- | --- | --- | --- |
-| D1 | **内联热词混合句心智预期** | 前半句向对话对象澄清错字 + 后半句附带记词库时，现行 `H0` 保留澄清正文并仅剥离记词从句（N=120 实证零误吞）；需定是否维持现状或补充提示文案/交互引导。 | 维持现行 `H0` |
 | D2 | **非 Coding Agent 阶段二（日常热词与轻量蒸馏上下文）** | 是否启动跨模型方案共议，敲定淘汰边界重叠、定期异步蒸馏与个人日常热词的存储及隐私边界。 | 暂缓，先稳基建 |
 | D3 | **下一阶段新渠道与生态 Agent 优先级** | 拍板优先立项顺序：`refiner.provider = "claude"`（本地无工具精修）、OpenCode 原生插件钩子路由，还是等待 Cursor / DeepSeek Harness 样本就绪。 | 需求驱动 |
 | D4 | **Windows/WSL2 `ClipboardGuard.cs` 延迟渲染防阻塞（Wave 4）** | 在隔离 Windows 11 构造真实慢延迟渲染剪贴板后，于「隔离钩子线程」与「可终止读板子进程」之间拍板。 | 暂缓专项 |
@@ -83,7 +82,7 @@
 
 1. **本地 CLI 订阅精修与零 Key 单跳音频演进**：
    - **`refiner.provider = "claude"`（规划中）**：待环境就绪后实测落地基于本机 Claude Code 的无工具纯文本精修渠道。
-   - **零 Key 原生音频单跳长期观察（`codex-cli` 已于 `v0.29.0` 发布）**：持续跟踪：① `terra`/`sol` 等轻量模型开放 `audio` 模态及 ChatGPT 订阅 OAuth `/v1/responses` 放开 `input_audio`（当前仍返回 `subscription_sharing_unsupported_capability`）后的性价比演化；② 是否为 `codex-cli` 单跳配置较紧上下文上限（如 `8K–16K` token）压低大上下文冷切额度消耗；③ 运行期多渠道热切（含 `auto` 零 Key 单跳与 OAuth 登录间无重启切换）是否值得引入额外状态机复杂度。
+   - **零 Key 原生音频单跳长期观察（`codex-cli` 已于 `v0.29.0` 发布）**：持续跟踪：① `terra`/`sol` 等轻量模型开放 `audio` 模态及 ChatGPT 订阅 OAuth `/v1/responses` 放开 `input_audio`（当前仍返回 `subscription_sharing_unsupported_capability`）后的性价比演化；② 是否为 `codex-cli` 单跳配置较紧上下文上限（如 `8K–16K` token）压低大上下文冷切额度消耗。
 2. **内联语音词库管理能力深度挖掘与体验打磨（差异化旗舰专项）**：
    - **二期进展（项 D 零提示词成本体验基建已落地）**：经三家跨模型共议收口，二期保持 `prompts.py` 与 `v: 1` 协议逐字节不变（0 字符 / 0 token 增量），落地双语 Toast（跟随 `ui.language` / WSL 宿主语言、拆分 `duplicate`/`not_found` 与全量细粒度跳过文案、英文 90 字符预算与 `set_case` 保目标拼写截断）、修复非致命护栏误触居中红色致命告警（改走既有非居中琥珀警告态 `"refiner_fallback"`，零新增原生 shim 状态，严守 15s 终态居中告警防抢占）及指南/README/`hotwords list`/`init`/`personal.txt` 模板可发现性补齐。
    - **条件触发池（二期暂缓，仅获实机需求证据后重开）**：
@@ -93,7 +92,7 @@
    - **护栏红线**：严守提示词精简与 `0` 误触发 / `0` 误吞句硬红线，后续若触及提示词改动须经双通道（`gpt-6.1-terra` 与 `gemini-helium` 各自独立达标）全套对抗评测验证后再合入。
 3. **非 Coding Agent 个人日常热词、轻量上下文与内联指令演进**：
    - **阶段二（日常热词与定期蒸馏上下文 · 暂缓，待跨模型共议收敛）**：延续「同一用户一致性优先于按好友细粒度隔离」「淘汰边界重叠 + `10K` 封口块淘汰前幂等异步蒸馏」「严格本机显式开关与防跨场景串台」三条设计基线，待基建稳定后共议定案；远期再按需评估未提词库的隐式听写纠错旁路学习（Arm C-Mixed）与二期精修备忘。
-   - **内联热词混合句体验权衡**：现行 `H0` 经双渠道 × 3 臂 × 20 样本 = 120 次受控回放验证全部硬门禁零违规（误触发 `0/102`、误吞句 `0/102`、协议泄漏 `0/120`、思考膨胀 `0/120`）；纯指令句仅改词库、纯错字澄清完整保留、混合句剥离记词从句并保留澄清正文。后续择机讨论是否优化提示文案以贴合新用户心智预期。
+   - **内联热词混合句体验权衡（已拍板维持现行 `H0`）**：现行 `H0` 经双渠道 × 3 臂 × 20 样本 = 120 次受控回放验证全部硬门禁零违规（误触发 `0/102`、误吞句 `0/102`、协议泄漏 `0/120`、思考膨胀 `0/120`）；纯指令句仅改词库、纯错字澄清完整保留、混合句剥离记词从句并保留澄清正文。
    - **项目级热词（`~/.agent-voice-input/hotwords/projects/<slug>.txt` · 延后）**：已完成设计评估（`@match path=` / `@match remote=` 自包含匹配），暂不实施；**安全红线**：绝不自动加载陌生或远端业务仓内未授权热词文件（防 Prompt Injection），仅允许经 CLI 显式确认导入。
 4. **多渠道声学/缓存回归门禁与模型持续跟踪**：
    - **多渠道真实缓存回归门禁**：凡改动精修消息结构、角色分配、分块边界或缓存断点，均须在仓外复测多块增量续写、`< 50K` 单块增长、词表热更恢复与 `agent`/`general` 分列命中率，并持续跟踪公开 `api.openai.com` `/responses` `< 50K` 尾块读写策略与火山方舟等渠道 `prompt_cache_key` 表现。
@@ -101,7 +100,6 @@
 5. **生态 Agent、桌面端与平台可选扩展赛道**：
    - **新兴 CLI / 桌面 Agent（基于 `v0.27.7` 公共路由基座）**：**OpenCode** 暂停无钩子启发式强合，后续改走原生插件钩子路径并复用已验证的只读 SQLite 读取核心；**Cursor** 待获取真实 transcript 样本后再推进；**DeepSeek Harness** 待官方提供稳定 TUI 标识与 `zstd` 零依赖读取方案后再推进。
    - **桌面版全新空会话 0 轮关联防线**：Antigravity 2.0、Claude Desktop 与 ChatGPT/Codex 桌面端新建空会话在生成标题/ID 前保守不绑定代码仓；实测 AGY 2.0 切回 `No Project` 时 `AXURL` 仍残留旧项目参数，若后续探索 0 轮探测须专门防假阳性。
-   - **外部免费语音输入法协作（方向 A 留档）**：三家 Hook（Claude Code / Codex / Antigravity）均不支持原地改写用户原消息；仅保留零 LLM、零 API Key 的 `SessionStart` 精简词表 + `UserPromptSubmit`（Claude/Codex）精确 `<-` 误听别名注入思路，待先用 20–30 条真实外部听写样本验证净收益后再评估。
    - **原生 Linux 明确延后项**：X11 单键 PTT（`XQueryKeymap`）与 `evdev`（避开 C-ABI 常驻进程与 `input` 组安全面）、GNOME Shell Wayland 活动窗口扩展、KDE Wayland 非 `tmux` 前台只读探测（待免自写 D-Bus 线协议与临时 KWin 脚本的标准途径出现再议；不规划 `wtype` 自动注入）以及 Linux 桌面 GUI Agent 应用绑定。
    - **分发与边缘契约**：Homebrew tap / Scoop、ChatGPT OAuth 无浏览器 Device Code Flow 跨机登录调研（仍严守 `0600` `<app_home>/auth/chatgpt.json` 与不碰 `~/.codex/auth.json`），以及原生 Windows 非默认 `AGENT_VOICE_INPUT_RUNTIME_DIR` 开机自启绑定契约。
 
@@ -139,6 +137,7 @@
 | `install-service` 跨进程注册表锁 | 裁剪关闭 | 单用户低频手工操作，加跨进程锁违背规模边界 |
 | `codex-cli` / `agy` 下 `general_history` 账号级隔离 | 结案维持 | 保持 provider 级指纹，避免启动期同步子进程探测或运行期中途清空历史 |
 | 内联语音词库永久排除项（语音查词、写 `suppress.txt`、批量清空/强删受保护词、经 LLM 一句话撤销 `undo`、单跳原生音频开启内联指令） | 永久排除 | 语音查词违背非对话编辑器红线；写 `suppress.txt`/批量清空风险不可逆；LLM `undo` 高频撞车 Coding Agent 口述且破坏声明式幂等 op；单跳音频缺少独立 `asr_draft` 无法做确定性 grounding 与防吞句回退 |
+| 运行期多渠道无重启热切换状态机 | 裁剪关闭 | 重启守护进程 <1s 且带录音避让，不引入额外状态机复杂度 |
 
 ---
 
