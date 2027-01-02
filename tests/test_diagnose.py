@@ -2829,7 +2829,7 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
         self.assertIn("保留词条", prot_msg)
         self.assertIn("# keep", prot_msg)
         self.assertIn("agent-voice-input hotwords path", prot_msg)
-        self.assertIn("'agent-voice-input hotwords remove <term>'", prot_msg)
+        self.assertIn("`agent-voice-input hotwords remove <term>`", prot_msg)
 
         # protocol_literal_in_draft / invalid_op / secret_blocked: scoped accurately to rejected op / this write
         proto_msg = _INLINE_HOTWORD_REASON_GUIDANCE["protocol_literal_in_draft"]
@@ -2986,6 +2986,222 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
         )
         self.assertIn("- Inline Hotwords: `1` utterance(s), parsed_ops=`1`, changed=`1`", clean_md)
         self.assertNotIn("  - `", clean_md)
+
+    def test_diagnose_inline_hotword_guidance_commands_parse_with_real_cli_parser(self) -> None:
+        import contextlib
+        import io
+        import re
+        import shlex
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.diagnose import _INLINE_HOTWORD_REASON_GUIDANCE
+
+        parser = cli_mod._build_parser()
+        cmd_re = re.compile(r"`([^`]+)`")
+        placeholder_re = re.compile(r"<[^>]+>")
+        total_cmds = 0
+
+        for code, msg in _INLINE_HOTWORD_REASON_GUIDANCE.items():
+            cmds = cmd_re.findall(msg)
+            outside = cmd_re.sub("", msg)
+            self.assertNotIn(
+                "agent-voice-input",
+                outside,
+                f"{code}: command mention outside backticks: {outside!r}",
+            )
+            self.assertNotIn(
+                "hotwords",
+                outside,
+                f"{code}: bare hotwords command outside backticks: {outside!r}",
+            )
+            for raw_cmd in cmds:
+                total_cmds += 1
+                self.assertTrue(
+                    raw_cmd.startswith("agent-voice-input hotwords "),
+                    f"{code}: command must start with 'agent-voice-input hotwords ': {raw_cmd!r}",
+                )
+                filled = placeholder_re.sub(
+                    lambda m: "DemoAlias" if "alias" in m.group(0).lower() else "DemoTerm",
+                    raw_cmd,
+                )
+                self.assertNotIn("<", filled, f"{code}: unreplaced placeholder in {filled!r}")
+                self.assertNotIn(">", filled, f"{code}: unreplaced placeholder in {filled!r}")
+                tokens = shlex.split(filled)
+                self.assertEqual(tokens[0], "agent-voice-input", f"{code}: {raw_cmd!r}")
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    try:
+                        parsed = parser.parse_args(tokens[1:])
+                    except SystemExit as exc:
+                        self.fail(
+                            f"{code}: command {raw_cmd!r} failed _build_parser().parse_args "
+                            f"(exit={exc.code}, stderr={err_buf.getvalue()!r})"
+                        )
+                self.assertEqual(parsed.subcmd, "hotwords", f"{code}: {raw_cmd!r}")
+                self.assertIn(
+                    parsed.hotwords_action,
+                    ("path", "list", "add", "remove", "check"),
+                    f"{code}: {raw_cmd!r}",
+                )
+                if parsed.hotwords_action in ("add", "remove"):
+                    self.assertTrue(parsed.terms, f"{code}: {raw_cmd!r} missing required terms")
+
+        self.assertGreaterEqual(total_cmds, 40)
+
+    def test_cli_diagnose_non_utf8_stdout_cp1252_and_ascii_exit_zero(self) -> None:
+        import contextlib
+        import io
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.config import Config
+        from agent_voice_input.control_ipc import append_diag_record
+        from agent_voice_input.diagnose import SessionTracker, run_diagnose_command
+
+        with tempfile.TemporaryDirectory(prefix="avi-diag-nonutf8-") as td:
+            home = Path(td)
+            app_dir = home / ".agent-voice-input"
+            rt = home / "rt"
+            app_dir.mkdir(mode=0o700)
+            rt.mkdir(mode=0o700)
+            cfg_file = app_dir / "config.toml"
+            cfg_file.write_text('[refiner]\nprovider = "off"\n', encoding="utf-8")
+            # Long daemon.log line forces U+2026 ellipsis in daemon_log_tail (exercises non-ASCII in --json too)
+            (rt / "daemon.log").write_text(
+                f"2027-01-02 10:00:00 INFO 中文日志诊断行 {'x' * 260}\n",
+                encoding="utf-8",
+            )
+            append_diag_record(
+                rt,
+                {
+                    "ts": 1700020000.0,
+                    "seq_id": 1,
+                    "ok": True,
+                    "mode": "general",
+                    "delivery_status": "inline_command",
+                    "raw_audio_sec": 3.0,
+                    "voiced_audio_sec": 2.4,
+                    "silence_trimmed_sec": 0.4,
+                    "asr_ms": 200,
+                    "refine_ms": 300,
+                    "total_ms": 520,
+                    "inline_hotwords_kind": "pure_command",
+                    "inline_hotwords_ops": 3,
+                    "inline_hotwords_changed": False,
+                    "inline_hotword_reasons": ["duplicate", "protected", "ungrounded"],
+                },
+            )
+            base_env = {
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "LOCALAPPDATA": str(home),
+                "APPDATA": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(app_dir),
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "AGENT_VOICE_INPUT_CONFIG": "",
+            }
+
+            for enc in ("cp1252", "ascii", "utf-8"):
+                with self.subTest(encoding=enc):
+                    env_enc = {**base_env, "PYTHONIOENCODING": enc}
+
+                    # 1) Markdown output via full CLI entrypoint (`cli.main(["diagnose"])`)
+                    raw_out = io.BytesIO()
+                    raw_err = io.BytesIO()
+                    wrap_out = io.TextIOWrapper(raw_out, encoding=enc, errors="strict")
+                    wrap_err = io.TextIOWrapper(raw_err, encoding=enc, errors="strict")
+                    try:
+                        with (
+                            mock.patch.dict(os.environ, env_enc, clear=True),
+                            mock.patch.object(SessionTracker, "sync_session", return_value=None),
+                            contextlib.redirect_stdout(wrap_out),
+                            contextlib.redirect_stderr(wrap_err),
+                        ):
+                            rc_md = cli_mod.main(["--config", str(cfg_file), "diagnose"])
+                        wrap_out.flush()
+                        wrap_err.flush()
+                    finally:
+                        wrap_out.detach()
+                        wrap_err.detach()
+
+                    self.assertEqual(rc_md, 0, raw_err.getvalue())
+                    self.assertEqual(raw_err.getvalue(), b"")
+                    md_bytes = raw_out.getvalue()
+                    self.assertGreater(len(md_bytes), 0)
+                    md_text = md_bytes.decode("utf-8")
+                    self.assertIn("# `agent-voice-input` Live Diagnostics", md_text)
+                    self.assertIn("- Daemon: `STOPPED`", md_text)
+                    self.assertIn("- Inline Hotwords:", md_text)
+                    self.assertIn("## Recent Utterances", md_text)
+                    self.assertIn("  - `duplicate`: ", md_text)
+                    self.assertIn("  - `protected`: ", md_text)
+                    self.assertIn("  - `ungrounded`: ", md_text)
+                    self.assertIn("词条或别名已存在于 personal.txt", md_text)
+                    self.assertIn("无法通过语音删除", md_text)
+
+                    # 2) JSON output via full CLI entrypoint (`cli.main(["diagnose", "--json"])`)
+                    raw_j_out = io.BytesIO()
+                    raw_j_err = io.BytesIO()
+                    wrap_j_out = io.TextIOWrapper(raw_j_out, encoding=enc, errors="strict")
+                    wrap_j_err = io.TextIOWrapper(raw_j_err, encoding=enc, errors="strict")
+                    try:
+                        with (
+                            mock.patch.dict(os.environ, env_enc, clear=True),
+                            mock.patch.object(SessionTracker, "sync_session", return_value=None),
+                            contextlib.redirect_stdout(wrap_j_out),
+                            contextlib.redirect_stderr(wrap_j_err),
+                        ):
+                            rc_json = cli_mod.main(["--config", str(cfg_file), "diagnose", "--json"])
+                        wrap_j_out.flush()
+                        wrap_j_err.flush()
+                    finally:
+                        wrap_j_out.detach()
+                        wrap_j_err.detach()
+
+                    self.assertEqual(rc_json, 0, raw_j_err.getvalue())
+                    self.assertEqual(raw_j_err.getvalue(), b"")
+                    json_bytes = raw_j_out.getvalue()
+                    self.assertGreater(len(json_bytes), 0)
+                    if enc != "utf-8":
+                        self.assertTrue(json_bytes.isascii(), json_bytes[:200])
+                    parsed = json.loads(json_bytes.decode(enc))
+                    self.assertEqual(
+                        parsed["summary"]["inline_hotword_reason_counts"],
+                        {"duplicate": 1, "protected": 1, "ungrounded": 1},
+                    )
+                    self.assertNotIn("inline_hotword_reason_guidance", parsed["summary"])
+                    self.assertIn("中文日志诊断行", parsed["daemon_log_tail"])
+
+            # 3) Direct run_diagnose_command fallback when stdout has NO .buffer and rejects non-ASCII
+            class _StrictAsciiTextOnlyStream:
+                encoding = "ascii"
+
+                def __init__(self) -> None:
+                    self.chunks: list[str] = []
+
+                def write(self, s: str) -> int:
+                    s.encode("ascii", errors="strict")
+                    self.chunks.append(s)
+                    return len(s)
+
+                def flush(self) -> None:
+                    pass
+
+            text_only = _StrictAsciiTextOnlyStream()
+            with (
+                mock.patch.object(SessionTracker, "sync_session", return_value=None),
+                contextlib.redirect_stdout(text_only),  # type: ignore[type-var]
+            ):
+                rc_direct = run_diagnose_command(
+                    Config(config_path=str(cfg_file)),
+                    base_env,
+                    runtime_dir=str(rt),
+                    as_json=False,
+                )
+            self.assertEqual(rc_direct, 0)
+            fallback_out = "".join(text_only.chunks)
+            self.assertTrue(fallback_out.isascii())
+            self.assertIn("# `agent-voice-input` Live Diagnostics", fallback_out)
+            self.assertIn("- Inline Hotwords:", fallback_out)
+            self.assertIn("  - `duplicate`: ", fallback_out)
+            self.assertIn("`agent-voice-input hotwords check <term>`", fallback_out)
 
     def test_single_hop_status_and_doctor_note_inline_hotwords_disabled(self) -> None:
         from agent_voice_input import cli as cli_mod

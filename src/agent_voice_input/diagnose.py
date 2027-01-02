@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import sys
 import time
 from typing import Any
 import urllib.parse
@@ -216,111 +217,112 @@ _INLINE_HOTWORD_REASON_GUIDANCE: dict[str, str] = {
     ),
     "non_trailing_sentinel": (
         "模型未将内联热词块置于输出末尾，已安全剥离并跳过本次写入"
-        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
+        "（可重说一遍，或改用 `agent-voice-input hotwords add <term>` / `agent-voice-input hotwords remove <term>`）。"
     ),
     "multiple_sentinels": (
         "模型输出了多个内联热词块，已安全剥离并跳过本次写入"
-        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
+        "（可重说一遍，或改用 `agent-voice-input hotwords add <term>` / `agent-voice-input hotwords remove <term>`）。"
     ),
     "unclosed_sentinel": (
         "模型输出了未闭合的内联热词标签，已安全剥离并跳过本次写入"
-        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
+        "（可重说一遍，或改用 `agent-voice-input hotwords add <term>` / `agent-voice-input hotwords remove <term>`）。"
     ),
     "malformed_sentinel": (
         "模型输出了格式异常的内联热词标签，已安全剥离并跳过本次写入"
-        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
+        "（可重说一遍，或改用 `agent-voice-input hotwords add <term>` / `agent-voice-input hotwords remove <term>`）。"
     ),
     "invalid_json": (
         "模型在内联热词块中输出了无效 JSON，已安全剥离并跳过本次写入"
-        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
+        "（可重说一遍，或改用 `agent-voice-input hotwords add <term>` / `agent-voice-input hotwords remove <term>`）。"
     ),
     "invalid_payload": (
         "模型输出的内联热词载荷不是 JSON 对象，已安全剥离并跳过本次写入"
-        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
+        "（可重说一遍，或改用 `agent-voice-input hotwords add <term>` / `agent-voice-input hotwords remove <term>`）。"
     ),
     "unsupported_version": (
         "模型输出了不支持的内联热词协议版本，已跳过本次写入"
-        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
+        "（可重说一遍，或改用 `agent-voice-input hotwords add <term>` / `agent-voice-input hotwords remove <term>`）。"
     ),
     "invalid_ops_list": (
         "模型输出的 ops 列表缺失、为空或超出单轮上限，已跳过本次写入"
-        "（可拆分指令重说，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
+        "（可拆分指令重说，或改用 `agent-voice-input hotwords add <term>` / `agent-voice-input hotwords remove <term>`）。"
     ),
     "secret_blocked": (
         "本次口述或内联指令命中凭据脱敏规则，已安全拦截并跳过本次内联热词写入。"
     ),
     "invalid_op": (
         "模型输出了不支持的操作类型，已跳过该被拒操作"
-        "（如需修改词库，请直接运行 'agent-voice-input hotwords add' 或 'hotwords remove'）。"
+        "（如需修改词库，请直接运行 `agent-voice-input hotwords add <term>` 或 `agent-voice-input hotwords remove <term>`）。"
     ),
     "invalid_term": (
         "词条未通过 personal.txt 校验（为空或含禁用字符），已跳过该被拒操作；"
-        "可先运行 'agent-voice-input hotwords check' 只读检查词库文件，"
-        "确认写法合法后再按需用 'agent-voice-input hotwords add <term>' 或 'hotwords remove <term>' 写入修改。"
+        "可先运行 `agent-voice-input hotwords check` 只读检查词库文件，"
+        "确认写法合法后再按需用 `agent-voice-input hotwords add <term>` 或 `agent-voice-input hotwords remove <term>` 写入修改。"
     ),
     "invalid_alias": (
         "别名未通过校验（为空、含禁用字符，或用于不支持别名的改大小写操作），已跳过该被拒操作；"
-        "可先运行 'agent-voice-input hotwords check <term>' 只读查看词条，"
-        "确认写法合法后再按需用 'agent-voice-input hotwords add <term> --alias <alias>' "
-        "或 'hotwords remove <term> --alias <alias>' 写入修改。"
+        "可先运行 `agent-voice-input hotwords check <term>` 只读查看词条，"
+        "确认写法合法后再按需用 `agent-voice-input hotwords add <term> --alias <alias>` "
+        "或 `agent-voice-input hotwords remove <term> --alias <alias>` 写入修改。"
     ),
     "short_ascii_alias": (
         "纯 ASCII 别名短于 3 个字符，已跳过该被拒操作以避免误替换；"
-        "请改用更长的误听别名，或用 'agent-voice-input hotwords add <term> --alias <alias>' 手动添加。"
+        "请改用更长的误听别名，或用 `agent-voice-input hotwords add <term> --alias <alias>` 手动添加。"
     ),
     "self_alias": (
         "别名与规范词条本身相同，已跳过该被拒操作；"
-        "请使用不同的误听别名，并通过 'agent-voice-input hotwords add <term> --alias <alias>' 添加。"
+        "请使用不同的误听别名，并通过 `agent-voice-input hotwords add <term> --alias <alias>` 添加。"
     ),
     "ungrounded": (
         "引用的词条或别名未在本轮或近期口述中出现（适用于新增别名或删除操作），已跳过该被拒操作；"
-        "请清晰重说对应词条，或直接运行 'agent-voice-input hotwords add' / 'hotwords remove'。"
+        "请清晰重说对应词条，或直接运行 `agent-voice-input hotwords add <term>` / `agent-voice-input hotwords remove <term>`。"
     ),
     "folded_remove_add": (
         "提示：同轮“先删后加且仅大小写不同”已自动折叠为就地改大小写（保留原有别名与置顶等元数据）。"
     ),
     "suppress_unreadable": (
         "无法安全读取 suppress.txt（权限异常、软链或 I/O 错误），已跳过该被拒操作；"
-        "请检查 'agent-voice-input hotwords path' 同级目录中的 suppress.txt 并运行 'agent-voice-input hotwords check'。"
+        "请检查 `agent-voice-input hotwords path` 同级目录中的 suppress.txt 并运行 `agent-voice-input hotwords check`。"
     ),
     "suppressed": (
         "词条或别名已被 suppress.txt 屏蔽，已跳过该被拒操作；"
-        "请运行 'agent-voice-input hotwords check <term>' 查看整词与别名屏蔽状态，"
-        "或在 'agent-voice-input hotwords path' 同级目录编辑 suppress.txt。"
+        "请运行 `agent-voice-input hotwords check <term>` 查看整词与别名屏蔽状态，"
+        "或在 `agent-voice-input hotwords path` 同级目录编辑 suppress.txt。"
     ),
     "conflict": (
         "同轮指令存在冲突，或与既有词条/别名冲突，已跳过该被拒操作；"
-        "请运行 'agent-voice-input hotwords check <term>' 或 'agent-voice-input hotwords list' 排查后通过 CLI 修改。"
+        "请运行 `agent-voice-input hotwords check <term>` 或 `agent-voice-input hotwords list` 排查后通过 CLI 修改。"
     ),
     "entry_limit": (
         "personal.txt 已达到最大词条数上限，已跳过该被拒操作；"
-        "请先运行 'agent-voice-input hotwords list' 排查，并用 'agent-voice-input hotwords remove <term>' 清理不常用词条。"
+        "请先运行 `agent-voice-input hotwords list` 排查，并用 `agent-voice-input hotwords remove <term>` 清理不常用词条。"
     ),
     "max_aliases": (
         "该词条已达到别名数量上限（5 个），已跳过该被拒操作；"
-        "请先运行 'agent-voice-input hotwords remove <term> --alias <alias>' 移除无用别名。"
+        "请先运行 `agent-voice-input hotwords remove <term> --alias <alias>` 移除无用别名。"
     ),
     "protected": (
         "该词条受 '!' 置顶或 '# keep' 保护，无法通过语音删除；"
-        "仅解除 '!' 置顶可运行 'agent-voice-input hotwords remove <term> --pin'（保留词条且不解除 '# keep'），"
-        "解除 '# keep' 请手工编辑 'agent-voice-input hotwords path' 指向的 personal.txt，"
-        "确认要整词删除则显式运行 'agent-voice-input hotwords remove <term>'。"
+        "仅解除 '!' 置顶可运行 `agent-voice-input hotwords remove <term> --pin`（保留词条且不解除 '# keep'），"
+        "解除 '# keep' 请手工编辑 `agent-voice-input hotwords path` 指向的 personal.txt，"
+        "确认要整词删除则显式运行 `agent-voice-input hotwords remove <term>`。"
     ),
     "duplicate": (
         "词条或别名已存在于 personal.txt（或大小写已一致），未重复写入；"
-        "可运行 'agent-voice-input hotwords check <term>' 只读查看详情，或用 'agent-voice-input hotwords add' 补充置顶/别名。"
+        "可运行 `agent-voice-input hotwords check <term>` 只读查看详情，"
+        "或用 `agent-voice-input hotwords add <term> --pin` / `agent-voice-input hotwords add <term> --alias <alias>` 补充置顶或别名。"
     ),
     "not_found": (
         "在 personal.txt 中未找到待删除的词条或别名；"
-        "请运行 'agent-voice-input hotwords check <term>' 或 'agent-voice-input hotwords list' 核对。"
+        "请运行 `agent-voice-input hotwords check <term>` 或 `agent-voice-input hotwords list` 核对。"
     ),
     "lock_busy": (
         "并发编辑导致热词文件锁正忙，已跳过本次写入；"
-        "请稍后重说语音指令，或运行 'agent-voice-input hotwords add' / 'hotwords remove'。"
+        "请稍后重说语音指令，或运行 `agent-voice-input hotwords add <term>` / `agent-voice-input hotwords remove <term>`。"
     ),
     "write_error": (
         "写入 personal.txt 失败（权限异常、软链或 I/O 错误）；"
-        "请查看 daemon.log 并运行 'agent-voice-input hotwords check' 排查。"
+        "请查看 daemon.log 并运行 `agent-voice-input hotwords check` 排查。"
     ),
 }
 
@@ -1425,6 +1427,47 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _print_stdout_safe(text: str) -> None:
+    """Print text to stdout without raising UnicodeEncodeError on non-UTF-8 text streams."""
+    target = sys.stdout
+    try:
+        print(text, file=target)
+        return
+    except UnicodeEncodeError:
+        pass
+    enc = getattr(target, "encoding", None) or "ascii"
+    try:
+        safe_text = text.encode(enc, errors="replace").decode(enc, errors="replace")
+    except LookupError:  # pragma: no cover - defensive fallback for non-standard stream encoding names
+        safe_text = text.encode("ascii", errors="replace").decode("ascii")
+    print(safe_text, file=target)
+
+
+def _write_stdout_utf8_line(text: str) -> None:
+    """Write text to stdout as UTF-8 bytes via ``.buffer`` when available, falling back to safe text output."""
+    target = sys.stdout
+    buf = getattr(target, "buffer", None)
+    if buf is not None:
+        try:
+            target.flush()
+        except Exception:  # pragma: no cover - best-effort flush before raw buffer write
+            pass
+        buf.write(f"{text}\n".encode("utf-8", errors="replace"))
+        try:
+            buf.flush()
+        except Exception:  # pragma: no cover - best-effort flush after raw buffer write
+            pass
+        return
+    _print_stdout_safe(text)
+
+
+def _json_dumps_for_stdout(obj: Any, *, indent: int | None = None) -> str:
+    """Serialize JSON for stdout, escaping non-ASCII when the stream is not UTF-8."""
+    out_enc = str(getattr(sys.stdout, "encoding", "") or "").strip().lower().replace("_", "-")
+    use_ascii = bool(out_enc) and out_enc not in ("utf-8", "utf8")
+    return json.dumps(obj, ensure_ascii=use_ascii, indent=indent)
+
+
 def run_diagnose_command(
     cfg: Config,
     env: Mapping[str, str],
@@ -1448,7 +1491,7 @@ def run_diagnose_command(
         config_arg=config_arg,
     )
     if as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        _print_stdout_safe(_json_dumps_for_stdout(payload, indent=2))
     else:
-        print(format_live_diagnostics_markdown(payload))
+        _write_stdout_utf8_line(format_live_diagnostics_markdown(payload))
     return 0
