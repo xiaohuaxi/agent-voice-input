@@ -2997,7 +2997,6 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
 
         parser = cli_mod._build_parser()
         cmd_re = re.compile(r"`([^`]+)`")
-        placeholder_re = re.compile(r"<[^>]+>")
         total_cmds = 0
 
         for code, msg in _INLINE_HOTWORD_REASON_GUIDANCE.items():
@@ -3019,12 +3018,9 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
                     raw_cmd.startswith("agent-voice-input hotwords "),
                     f"{code}: command must start with 'agent-voice-input hotwords ': {raw_cmd!r}",
                 )
-                filled = placeholder_re.sub(
-                    lambda m: "DemoAlias" if "alias" in m.group(0).lower() else "DemoTerm",
-                    raw_cmd,
-                )
-                self.assertNotIn("<", filled, f"{code}: unreplaced placeholder in {filled!r}")
-                self.assertNotIn(">", filled, f"{code}: unreplaced placeholder in {filled!r}")
+                filled = raw_cmd.replace("<term>", "DemoTerm").replace("<alias>", "DemoAlias")
+                self.assertNotIn("<", filled, f"{code}: unknown placeholder in {filled!r}")
+                self.assertNotIn(">", filled, f"{code}: unknown placeholder in {filled!r}")
                 tokens = shlex.split(filled)
                 self.assertEqual(tokens[0], "agent-voice-input", f"{code}: {raw_cmd!r}")
                 err_buf = io.StringIO()
@@ -3044,6 +3040,21 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
                 )
                 if parsed.hotwords_action in ("add", "remove"):
                     self.assertTrue(parsed.terms, f"{code}: {raw_cmd!r} missing required terms")
+                    self.assertTrue(
+                        all(t == "DemoTerm" for t in parsed.terms),
+                        f"{code}: {raw_cmd!r} positional terms must use <term>",
+                    )
+                    if parsed.alias:
+                        self.assertEqual(
+                            len(parsed.terms),
+                            1,
+                            f"{code}: {raw_cmd!r} with --alias must specify exactly 1 canonical <term>",
+                        )
+                        self.assertEqual(
+                            parsed.alias,
+                            ["DemoAlias"] * len(parsed.alias),
+                            f"{code}: {raw_cmd!r} --alias value must be <alias>",
+                        )
 
         self.assertGreaterEqual(total_cmds, 40)
 
