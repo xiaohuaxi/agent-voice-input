@@ -2739,6 +2739,26 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
         )
         self.assertEqual(brief_plain, brief_with_new)
 
+    def test_sanitize_diag_record_preserves_sparse_deferred_armed_bool(self) -> None:
+        from agent_voice_input.diagnose import _DIAG_BOOL_FIELDS, _sanitize_diag_record
+
+        self.assertIn("deferred_armed", _DIAG_BOOL_FIELDS)
+        clean_armed = _sanitize_diag_record(
+            {"seq_id": 1, "ok": True, "pasted": False, "clipboard": True, "deferred_armed": True},
+            lambda s: s,
+        )
+        self.assertIs(clean_armed.get("deferred_armed"), True)
+        clean_unarmed = _sanitize_diag_record(
+            {"seq_id": 2, "ok": True, "pasted": False, "clipboard": True},
+            lambda s: s,
+        )
+        self.assertNotIn("deferred_armed", clean_unarmed)
+        clean_bad_type = _sanitize_diag_record(
+            {"seq_id": 3, "ok": True, "deferred_armed": "yes"},
+            lambda s: s,
+        )
+        self.assertNotIn("deferred_armed", clean_bad_type)
+
 
 if __name__ == "__main__":
     unittest.main()

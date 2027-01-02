@@ -268,7 +268,7 @@ class DeferredProbeResult:
     clipboard_seq: int | None = None; mouse_buttons_down: bool = False; modifiers_down: bool = False; key_down_count: int | None = None
     key_count_available: bool = False; paste_shortcut_seq: int = 0; app_instances: int = 0
     process: str = ""; current_fallback_id: int = 0; consumed_fallback_ids: tuple[int, ...] = (); restore_pending: bool = False
-    transient_busy: bool = False
+    transient_busy: bool = False; mouse_down_count: int | None = None
 
 
 def parse_deferred_probe_reply(res: Mapping[str, Any]) -> DeferredProbeResult:
@@ -296,6 +296,7 @@ def parse_deferred_probe_reply(res: Mapping[str, Any]) -> DeferredProbeResult:
         current_fallback_id=raw_fb_id if (raw_fb_id is not None and raw_fb_id > 0) else 0,
         consumed_fallback_ids=parse_consumed_fallback_ids(res.get("consumed_fallback_ids")),
         restore_pending=bool(res.get("restore_pending")),
+        mouse_down_count=parse_optional_int(res.get("mouse_down_count")),
     )
 
 

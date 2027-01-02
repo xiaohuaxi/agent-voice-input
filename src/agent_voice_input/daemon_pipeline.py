@@ -132,6 +132,7 @@ from .workspace_claude import (
 from .workspace_codex import resolve_codex_desktop_session_by_title
 from .workspace_grokbot import (
     GrokbotSelection,
+    _account_scope_digest,
     read_grokbot_selection,
     resolve_grokbot_desktop_session,
 )
@@ -1760,6 +1761,12 @@ def _make_desktop_same_window_verifier(
         return bool(re_match is not None and re_match.session_id == bound_sid)
 
     setattr(_verify, "_accepts_deadline", True)
+    if kind == "grokbot" and bound_sid and grokbot_account:
+        setattr(
+            _verify,
+            "_deferred_session_anchor",
+            ("grokbot", _account_scope_digest(grokbot_account), bound_sid.lower()),
+        )
     return _verify
 
 

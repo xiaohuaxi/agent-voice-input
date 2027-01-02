@@ -24,6 +24,7 @@ from .cancel import CancelToken, OperationCancelled, deadline_after, sleep_coope
 from .app_scope import (
     APPLE_TERMINAL_BUNDLE_ID,
     GHOSTTY_BUNDLE_ID,
+    GROKBOT_BUNDLE_ID,
     ITERM2_BUNDLE_ID,
     MACOS_TERMINAL_BUNDLE_IDS,
     MACOS_TERMINALS,
@@ -42,8 +43,10 @@ from .config import (
     validate_hotkey_for_platform,
 )
 from .deferred_paste import (
+    DesktopSessionAnchor,
     is_deferred_paste_eligible,
     is_deferred_target_multi_instance,
+    macos_deferred_target_key,
 )
 from .ffmpeg_recorder import FfmpegWavRecorder, stream_key_test_proc
 from .hud import resolve_ui_language
@@ -89,7 +92,7 @@ from .session_registry import _collect_registry_tmux_sockets
 from .workspace_claude import _parse_claude_desktop_page_url
 
 MAC_SHIM_DIR = Path(__file__).resolve().with_name("mac_shim")
-SHIM_SCHEMA_VERSION = 5
+SHIM_SCHEMA_VERSION = 6
 MAC_SHIM_COMPILE_TIMEOUT_SEC: int = 180
 MAC_SHIM_SELF_CHECK_TIMEOUT_SEC: float = 15.0
 MACOS_FFMPEG_STARTUP_TIMEOUT_SEC: float = 6.0
@@ -105,6 +108,9 @@ MACOS_FG_PROBE_BUDGET_SEC: float = 3.7
 # Split Swift native paste validity (2.8s) from Python RPC confirmation window (5.0s).
 MACOS_PASTE_CLIP_DEADLINE_MS: int = 2800
 MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC: float = 5.0
+MACOS_DEFERRED_RPC_HEADROOM_SEC: float = 0.35
+MACOS_DEFERRED_MIN_NATIVE_DEADLINE_MS: int = 300
+MACOS_DEFERRED_VERIFIER_TIMEOUT_SEC: float = 1.0
 # Post-release delivery work safety net (fg recheck soft cap 3.0s + paste RPC 5.0s = 8.0s).
 MACOS_DELIVER_WORK_BUDGET_SEC: float = 8.0
 MACOS_DELIVER_FG_RECHECK_BUDGET_SEC: float = 3.0
@@ -5272,6 +5278,9 @@ class MacOSPlatform(JsonlShimMixin):
     def _shim_supports_key_state_immediate(self) -> bool:
         return self._has_managed_shim() and ("key_state_immediate" in self._shim_caps)
 
+    def _shim_supports_deferred_paste_clip(self) -> bool:
+        return self._has_managed_shim() and ("deferred_paste_clip" in self._shim_caps)
+
     def _populate_paste_expectations(
         self,
         req: dict[str, Any],
@@ -5681,8 +5690,24 @@ class MacOSPlatform(JsonlShimMixin):
             settle_ret = before_clipboard_write()
             return bool(settle_ret) or (time.monotonic() - t_settle0) >= 0.001
 
-        def _verify_same_window(cur_fg: ForegroundWindow, *, deadline: float | None = None) -> bool:
-            return invoke_same_window_verifier(same_window_verifier, cur_fg, deadline=deadline)
+        def _verify_same_window_ex(
+            cur_fg: ForegroundWindow, *, deadline: float | None = None
+        ) -> tuple[bool, bool]:
+            if same_window_verifier is None:
+                return True, False
+            raised_box = [False]
+
+            def _guarded_verifier(w: ForegroundWindow, **kw: Any) -> bool:
+                try:
+                    return bool(same_window_verifier(w, **kw))
+                except Exception:
+                    raised_box[0] = True
+                    raise
+
+            if getattr(same_window_verifier, "_accepts_deadline", False):
+                setattr(_guarded_verifier, "_accepts_deadline", True)
+            ok = invoke_same_window_verifier(_guarded_verifier, cur_fg, deadline=deadline)
+            return ok, raised_box[0]
 
         def _is_beep_suppressed() -> bool:
             return bool(suppress_beep() if callable(suppress_beep) else suppress_beep)
@@ -5825,7 +5850,6 @@ class MacOSPlatform(JsonlShimMixin):
                 and (fg.process or fg.bundle_id)
                 and not self.is_allowed_terminal(fg)
             )
-            or not _verify_same_window(fg, deadline=first_fg_dl)
         ):
             fb_reason = (
                 "session_conflict"
@@ -5833,6 +5857,25 @@ class MacOSPlatform(JsonlShimMixin):
                 else "focus_changed"
             )
             return _fallback_to_clipboard(fb_reason, fg.process)
+        if same_window_verifier is not None:
+            if time.monotonic() >= first_fg_dl:
+                return _fallback_to_clipboard("focus_changed", fg.process)
+            ver_ok, ver_raised = _verify_same_window_ex(fg, deadline=first_fg_dl)
+            timed_out_post = time.monotonic() >= first_fg_dl
+            if not ver_ok or timed_out_post:
+                fb_reason = (
+                    "session_conflict"
+                    if (
+                        not ver_ok
+                        and not ver_raised
+                        and not timed_out_post
+                        and origin_window is not None
+                        and origin_window.hwnd > 0
+                        and fg.hwnd == origin_window.hwnd
+                    )
+                    else "focus_changed"
+                )
+                return _fallback_to_clipboard(fb_reason, fg.process)
         fg_is_term = self.is_allowed_terminal(fg)
         require_window_guard = _requires_window_guard(origin_window, fg)
         if (
@@ -6061,8 +6104,6 @@ class MacOSPlatform(JsonlShimMixin):
                     and (fg.process or fg.bundle_id)
                     and not self.is_allowed_terminal(fg)
                 )
-                or not _verify_same_window(fg, deadline=fg_recheck_deadline)
-                or time.monotonic() >= fg_recheck_deadline
             ):
                 fb_reason = (
                     "session_conflict"
@@ -6070,6 +6111,27 @@ class MacOSPlatform(JsonlShimMixin):
                     else "focus_changed"
                 )
                 return _fallback_to_clipboard(fb_reason, fg.process or prev_fg_proc)
+            if same_window_verifier is not None:
+                if time.monotonic() >= fg_recheck_deadline:
+                    return _fallback_to_clipboard("focus_changed", fg.process or prev_fg_proc)
+                ver_ok, ver_raised = _verify_same_window_ex(fg, deadline=fg_recheck_deadline)
+                timed_out_post = time.monotonic() >= fg_recheck_deadline
+                if not ver_ok or timed_out_post:
+                    fb_reason = (
+                        "session_conflict"
+                        if (
+                            not ver_ok
+                            and not ver_raised
+                            and not timed_out_post
+                            and origin_window is not None
+                            and origin_window.hwnd > 0
+                            and fg.hwnd == origin_window.hwnd
+                        )
+                        else "focus_changed"
+                    )
+                    return _fallback_to_clipboard(fb_reason, fg.process or prev_fg_proc)
+            elif time.monotonic() >= fg_recheck_deadline:
+                return _fallback_to_clipboard("focus_changed", fg.process or prev_fg_proc)
             if same_window_verifier is not None:
                 # Single lightweight post-verifier foreground check: catches in-window
                 # conversation switches (e.g. A -> B with unchanged window_id) that occurred
@@ -6444,7 +6506,236 @@ class MacOSPlatform(JsonlShimMixin):
             return _ret("aborted", "osascript_unexpected")
         return _ret("aborted", "ineligible_target")
 
+    def deferred_paste_clipboard(
+        self,
+        text: str,
+        origin_win: ForegroundWindow,
+        *,
+        seq_id: int,
+        expected_fallback_id: int = 0,
+        shim_instance_id: int = 0,
+        expected_key_down_count: int | None = None,
+        expected_paste_shortcut_seq: int | None = None,
+        expected_mouse_down_count: int | None = None,
+        desktop_session_anchor: DesktopSessionAnchor | None = None,
+        same_window_verifier: Callable[..., bool] | None = None,
+        pre_commit_check: Callable[[], bool] | None = None,
+        on_consumed_fallback_ids: Callable[[tuple[int, ...]], None] | None = None,
+        on_detail: Callable[[str], None] | None = None,
+        cancel_token: CancelToken | None = None,
+        deadline: float | None = None,
+        **_: Any,
+    ) -> tuple[str, bool]:
+        del seq_id
+
+        def _note_detail(code: str) -> None:
+            if code and on_detail is not None:
+                try:
+                    on_detail(code)
+                except Exception:
+                    pass
+
+        if not text:
+            _note_detail("empty_text")
+            return "aborted", False
+        if cancel_token is not None and cancel_token.is_cancelled():
+            _note_detail("pre_commit_aborted")
+            return "aborted", False
+        key = macos_deferred_target_key(
+            origin_win, desktop_session_anchor=desktop_session_anchor
+        )
+        if key is None or key[0] != "macos_desktop_clip" or not callable(same_window_verifier):
+            _note_detail("ineligible_target")
+            return "aborted", False
+        writer = self._get_live_writer_for_instance(shim_instance_id)
+        if writer is None or not self._shim_supports_deferred_paste_clip():
+            _note_detail("shim_unavailable")
+            return "aborted", False
+
+        max_dl = deadline_after(MACOS_DELIVER_WORK_BUDGET_SEC, clock=time.monotonic)
+        eff_dl = max_dl if deadline is None else min(max_dl, float(deadline))
+        if time.monotonic() >= eff_dl:
+            _note_detail("deadline_exceeded")
+            return "aborted", False
+        if pre_commit_check is not None and not pre_commit_check():
+            _note_detail("pre_commit_aborted")
+            return "aborted", False
+
+        now_ver = time.monotonic()
+        ver_dl = min(eff_dl, now_ver + MACOS_DEFERRED_VERIFIER_TIMEOUT_SEC)
+        if now_ver >= ver_dl:
+            _note_detail("deadline_exceeded")
+            return "aborted", False
+        live_stub = ForegroundWindow(
+            hwnd=origin_win.hwnd,
+            process=origin_win.process,
+            title=origin_win.title,
+            bundle_id=origin_win.bundle_id,
+            pid=origin_win.pid,
+            app_instances=1,
+        )
+        ver_ok = invoke_same_window_verifier(same_window_verifier, live_stub, deadline=ver_dl)
+        now_after_ver = time.monotonic()
+        if not ver_ok:
+            if cancel_token is not None and cancel_token.is_cancelled():
+                _note_detail("pre_commit_aborted")
+                return "aborted", False
+            if now_after_ver >= eff_dl:
+                _note_detail("deadline_exceeded")
+                return "aborted", False
+            if now_after_ver >= ver_dl:
+                _note_detail("transient_busy")
+                return "retry_later", False
+            _note_detail("session_conflict")
+            return "aborted", False
+        if pre_commit_check is not None and not pre_commit_check():
+            _note_detail("pre_commit_aborted")
+            return "aborted", False
+
+        # Compute RPC and native budgets strictly after pre_commit_check() + verifier, immediately before _shim_rpc.
+        rem_now = eff_dl - time.monotonic()
+        rpc_timeout = min(MACOS_PASTE_CLIP_RPC_TIMEOUT_SEC, rem_now)
+        native_deadline_ms = min(
+            MACOS_PASTE_CLIP_DEADLINE_MS,
+            int((rpc_timeout - MACOS_DEFERRED_RPC_HEADROOM_SEC) * 1000),
+        )
+        if native_deadline_ms < MACOS_DEFERRED_MIN_NATIVE_DEADLINE_MS:
+            _note_detail("deadline_exceeded")
+            return "aborted", False
+        if cancel_token is not None and cancel_token.is_cancelled():
+            _note_detail("pre_commit_aborted")
+            return "aborted", False
+
+        eff_fb_id = max(0, int(expected_fallback_id or 0))
+        req: dict[str, Any] = {
+            "cmd": "paste_cmd_v",
+            "text": text,
+            "expect_bundle_id": origin_win.bundle_id.strip(),
+            "expect_process": origin_win.process.strip(),
+            "expect_pid": int(origin_win.pid),
+            "expect_hwnd": int(origin_win.hwnd),
+            "deadline_ms": native_deadline_ms,
+            "no_fallback_write": True,
+            "require_restorable_snapshot": True,
+        }
+        if eff_fb_id > 0:
+            req["clear_after_paste_if_fallback_id"] = eff_fb_id
+        if expected_key_down_count is not None:
+            req["expected_key_down_count"] = int(expected_key_down_count)
+        if expected_paste_shortcut_seq is not None:
+            req["expected_paste_shortcut_seq"] = int(expected_paste_shortcut_seq)
+        if expected_mouse_down_count is not None:
+            req["expected_mouse_down_count"] = int(expected_mouse_down_count)
+
+        self._rpc_tls.last_sent_shim_id = 0
+        try:
+            res = self._shim_rpc(
+                req,
+                timeout_sec=rpc_timeout,
+                allow_retry=False,
+                target_writer=writer,
+                deadline=eff_dl,
+                cancel_token=cancel_token,
+                raise_not_sent=True,
+            )
+        except _ShimWriteTimeout as exc:
+            if exc.write_status == "not_sent":
+                _note_detail("rpc_not_sent")
+                return "retry_later", False
+            self._last_clipboard_paste_mono = time.monotonic()
+            self.async_clipboard_restore_sec = MACOS_CLIP_RESTORE_DELAY_SEC
+            _note_detail("rpc_partial_timeout")
+            return "aborted", True
+        except BrokenPipeError:
+            _note_detail("rpc_failed")
+            return "aborted", False
+        except OperationCancelled:
+            if int(getattr(self._rpc_tls, "last_sent_shim_id", 0) or 0) > 0:
+                self._last_clipboard_paste_mono = time.monotonic()
+                self.async_clipboard_restore_sec = MACOS_CLIP_RESTORE_DELAY_SEC
+                _note_detail("rpc_failed")
+                return "aborted", True
+            _note_detail("pre_commit_aborted")
+            return "aborted", False
+        except Exception:
+            self._last_clipboard_paste_mono = time.monotonic()
+            self.async_clipboard_restore_sec = MACOS_CLIP_RESTORE_DELAY_SEC
+            _note_detail("rpc_failed")
+            return "aborted", True
+
+        if res is None:
+            self._last_clipboard_paste_mono = time.monotonic()
+            self.async_clipboard_restore_sec = MACOS_CLIP_RESTORE_DELAY_SEC
+            _note_detail("rpc_partial_timeout")
+            return "aborted", True
+        if not isinstance(res, dict):
+            self._last_clipboard_paste_mono = time.monotonic()
+            self.async_clipboard_restore_sec = MACOS_CLIP_RESTORE_DELAY_SEC
+            _note_detail("rpc_failed")
+            return "aborted", True
+        if res.get("ok") is False or "error" in res:
+            _note_detail("shim_error")
+            return "aborted", False
+        if res.get("ok") is not True:
+            self._last_clipboard_paste_mono = time.monotonic()
+            self.async_clipboard_restore_sec = MACOS_CLIP_RESTORE_DELAY_SEC
+            _note_detail("rpc_failed")
+            return "aborted", True
+
+        consumed = parse_consumed_fallback_ids(res.get("consumed_fallback_ids"))
+        if consumed and on_consumed_fallback_ids is not None:
+            try:
+                on_consumed_fallback_ids(consumed)
+            except Exception:
+                pass
+        if bool(res.get("posted")):
+            self._last_clipboard_paste_mono = time.monotonic()
+            self.async_clipboard_restore_sec = MACOS_CLIP_RESTORE_DELAY_SEC
+            if bool(res.get("clipboard")):
+                return "pasted", True
+            _note_detail("shim_error")
+            return "aborted", True
+
+        reason = str(res.get("reason") or "aborted")
+        if reason == "paste_shortcut_activity":
+            if eff_fb_id > 0 and eff_fb_id in consumed:
+                _note_detail("consumed_fallback")
+                return "aborted", False
+            _note_detail("paste_shortcut_activity")
+            return "retry_later", False
+        if reason == "unrestorable_snapshot":
+            _note_detail("unrestorable_snapshot")
+            return "retry_backoff", False
+        if reason in (
+            "focus_changed",
+            "input_held",
+            "key_held",
+            "key_activity",
+            "mouse_activity",
+            "clipboard_changed",
+            "restore_pending",
+            "paste_deadline_exceeded",
+        ):
+            _note_detail(reason)
+            return "retry_later", False
+        if reason in (
+            "multi_instance",
+            "accessibility_denied",
+            "key_count_unavailable",
+            "cgevent_failed",
+            "clipboard_failed",
+        ):
+            _note_detail(reason)
+            return "aborted", False
+        _note_detail("shim_rejected")
+        return "aborted", False
+
     def deferred_paste_deliver(
         self, text: str, origin_win: ForegroundWindow, **kw: Any
     ) -> tuple[str, bool]:
+        if (
+            kw.get("desktop_session_anchor") is not None
+            or (origin_win.bundle_id or "").strip().lower() == GROKBOT_BUNDLE_ID
+        ):
+            return self.deferred_paste_clipboard(text, origin_win, **kw)
         return self.deferred_paste_direct(text, origin_win, **kw), False

@@ -143,7 +143,7 @@ from .daemon_pipeline import (
     run_selftest_wav_request,
     validate_selftest_wav_request,
 )
-from .deferred_paste import PendingDeliveryMailbox
+from .deferred_paste import PendingDeliveryMailbox, extract_desktop_session_anchor
 from .general_history import GeneralHistoryStore
 from .general_history_store import GeneralHistoryPersistence, compute_receiver_fingerprint
 from .hotwords import resolve_personal_hotwords_path
@@ -4965,7 +4965,14 @@ class VoiceInputDaemon:
                 self.cfg.delivery.deferred_paste_timeout_sec > 0
                 and not task.no_paste and task.audio_source not in ("retry", "file", "selftest_wav")
             )
-            target_key = self._deferred_paste.resolve_target_key(origin_win) if can_defer else None
+            desktop_anchor = extract_desktop_session_anchor(same_window_verifier) if can_defer else None
+            target_key = (
+                self._deferred_paste.resolve_target_key(
+                    origin_win, desktop_session_anchor=desktop_anchor
+                )
+                if can_defer
+                else None
+            )
             same_slot_queued = (target_key is not None) and self._deferred_paste.has_live_items(
                 target_key, origin_win=origin_win
             )
@@ -5005,6 +5012,8 @@ class VoiceInputDaemon:
                     origin_shim_instance_id=task.origin_shim_instance_id,
                     timeout_sec=self.cfg.delivery.deferred_paste_timeout_sec,
                     force_same_slot=same_slot_queued, consumed_fallback_ids=paste_out.consumed_fallback_ids,
+                    desktop_session_anchor=desktop_anchor,
+                    same_window_verifier=same_window_verifier,
                 )
             return paste_out
 
@@ -5266,6 +5275,13 @@ class VoiceInputDaemon:
                         self.cfg, env=self.env, platform=self.platform
                     ),
                 )
+            if self.cfg.delivery.deferred_paste_timeout_sec > 0 and low_pr == "focus_changed":
+                return format_copied_hud_text(
+                    "deferred_unarmed",
+                    _resolve_effective_ui_language(
+                        self.cfg, env=self.env, platform=self.platform
+                    ),
+                )
         elif hud_st == "empty" and str(summary.get("skipped_reason") or "").strip().lower() == "too_short":
             return format_too_short_hud_text(
                 _resolve_effective_ui_language(
@@ -5356,6 +5372,8 @@ class VoiceInputDaemon:
         outcome: tuple[dict[str, Any], str, int, str],
     ) -> None:
         summary, hud_st, hud_dur_ms, beep_k = outcome
+        if task.deferred_armed is True:
+            summary["deferred_armed"] = True
         summary.setdefault("id", generate_utterance_id())
         summary.setdefault("ts", format_local_iso_ts())
         self._append_diag(summary)

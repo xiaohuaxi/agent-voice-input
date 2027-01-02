@@ -2336,6 +2336,7 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
                 case "com.mitchellh.ghostty": return 2
                 case "com.apple.Terminal": return 3
                 case "com.googlecode.iterm2": return 4
+                case "com.anysphere.sand": return 1
                 default: return 99
                 }
             }
@@ -2344,12 +2345,14 @@ func runSelfCheck(dumpHudPngDir: String? = nil) -> Int32 {
             try check(runningInstanceCount(bundleId: "com.mitchellh.ghostty", allowProbe: false, countProvider: fakeCountProvider) == 0, "allowProbe=false skips ghostty runningInstanceCount enumeration")
             try check(runningInstanceCount(bundleId: "com.apple.Terminal", allowProbe: false, countProvider: fakeCountProvider) == 0, "allowProbe=false skips Terminal runningInstanceCount enumeration")
             try check(runningInstanceCount(bundleId: "com.googlecode.iterm2", allowProbe: false, countProvider: fakeCountProvider) == 0, "allowProbe=false skips iTerm2 runningInstanceCount enumeration")
+            try check(runningInstanceCount(bundleId: "com.anysphere.sand", allowProbe: false, countProvider: fakeCountProvider) == 0, "allowProbe=false skips Grok Bot runningInstanceCount enumeration")
             try check(queriedInstanceBundles.isEmpty, "skipped/non-counted runningInstanceCount never invokes provider")
             try check(runningInstanceCount(bundleId: " COM.MITCHELLH.GHOSTTY ", countProvider: fakeCountProvider) == 2, "ghostty runningInstanceCount passes canonical bundleId and returns count")
             try check(runningInstanceCount(bundleId: "com.apple.terminal", countProvider: fakeCountProvider) == 3, "Terminal runningInstanceCount maps lowercase input to canonical com.apple.Terminal")
             try check(runningInstanceCount(bundleId: "COM.GOOGLECODE.ITERM2", countProvider: fakeCountProvider) == 4, "iTerm2 runningInstanceCount passes canonical com.googlecode.iterm2")
-            try check(queriedInstanceBundles == ["com.mitchellh.ghostty", "com.apple.Terminal", "com.googlecode.iterm2"], "runningInstanceCount queries exact canonical bundleIds for all three terminals")
-            try check(runningInstanceCount(bundleId: "com.mitchellh.ghostty") >= 0 && runningInstanceCount(bundleId: "com.apple.Terminal") >= 0 && runningInstanceCount(bundleId: "com.googlecode.iterm2") >= 0, "live runningInstanceCount returns non-negative counts for all three terminals")
+            try check(runningInstanceCount(bundleId: " COM.ANYSPHERE.SAND ", countProvider: fakeCountProvider) == 1, "Grok Bot runningInstanceCount passes canonical com.anysphere.sand")
+            try check(queriedInstanceBundles == ["com.mitchellh.ghostty", "com.apple.Terminal", "com.googlecode.iterm2", "com.anysphere.sand"], "runningInstanceCount queries exact canonical bundleIds for all counted apps")
+            try check(runningInstanceCount(bundleId: "com.mitchellh.ghostty") >= 0 && runningInstanceCount(bundleId: "com.apple.Terminal") >= 0 && runningInstanceCount(bundleId: "com.googlecode.iterm2") >= 0 && runningInstanceCount(bundleId: "com.anysphere.sand") >= 0, "live runningInstanceCount returns non-negative counts for all counted apps")
             let multiGhosttyDrifted = queryFrontWindowMetadata(
                 pid: 4242,
                 bundleId: "com.mitchellh.ghostty",
@@ -3114,6 +3117,324 @@ private func runPasteGuardSelfCheck() throws -> Int {
     }
     try assertPG(!autoGuard.restorePending, "auto_restore_timer: restorePending must clear automatically without flushPendingRestore")
     try assertPG(autoPb.string(forType: .string) == "auto_restore_prior_clip", "auto_restore_timer: original clipboard must be restored automatically by timer")
+
+    // 5) Protocol v6: kPbReqFlagStrict + kPbStatusSensitiveClearOnly + writeTransientDetailed + deferred noFallbackWrite matrix
+    let reqNonStrict = encodePasteboardRequestWord(maxSnapshotBytes: 4096, strict: false)
+    let decNonStrict = decodePasteboardRequestWord(reqNonStrict)
+    try assertPG(decNonStrict.maxSnapshotBytes == 4096 && !decNonStrict.strict && (reqNonStrict & kPbReqFlagStrict) == 0, "v6 req word non-strict roundtrip")
+    let reqStrict = encodePasteboardRequestWord(maxSnapshotBytes: 4096, strict: true)
+    let decStrict = decodePasteboardRequestWord(reqStrict)
+    try assertPG(decStrict.maxSnapshotBytes == 4096 && decStrict.strict && (reqStrict & kPbReqFlagStrict) != 0, "v6 req word strict roundtrip")
+
+    let (sensHdr, sensPayload) = encodePasteboardResponse(outcome: .sensitiveClearOnly)
+    try assertPG(sensHdr.count == 5 && sensPayload.isEmpty && sensHdr[0] == kPbStatusSensitiveClearOnly, "v6 wire encode .sensitiveClearOnly")
+    if case .some(.some(.sensitiveClearOnly)) = decodePasteboardResponse(statusByte: sensHdr[0], payload: sensPayload) {
+        // expected
+    } else {
+        try assertPG(false, "v6 wire decode .sensitiveClearOnly")
+    }
+    try assertPG(PasteboardGuard.isSnapRestorableForDeferredPaste(.clearOnly), "v6 .clearOnly restorable")
+    try assertPG(PasteboardGuard.isSnapRestorableForDeferredPaste(.plainFallback(text: "x", fallbackId: 1)), "v6 .plainFallback restorable")
+    try assertPG(PasteboardGuard.isSnapRestorableForDeferredPaste(.items([[(.string, Data("x".utf8))]])), "v6 .items restorable")
+    try assertPG(!PasteboardGuard.isSnapRestorableForDeferredPaste(nil), "v6 nil unrestorable")
+    try assertPG(!PasteboardGuard.isSnapRestorableForDeferredPaste(.sensitiveClearOnly), "v6 .sensitiveClearOnly unrestorable")
+
+    // Classify concealed / external transient vs ownRestored vs empty
+    let concealedItem = NSPasteboardItem()
+    _ = concealedItem.setString("s3cr3t", forType: .string)
+    _ = concealedItem.setData(Data(), forType: PasteboardGuard.concealedType)
+    if case .sensitiveClearOnly = PasteboardGuard.classifyRawPasteboardItems([concealedItem]) {
+        // expected
+    } else {
+        try assertPG(false, "v6 concealedType must map to .sensitiveClearOnly")
+    }
+    let extTransientItem = NSPasteboardItem()
+    _ = extTransientItem.setString("ephemeral", forType: .string)
+    _ = extTransientItem.setData(Data(), forType: PasteboardGuard.transientType)
+    if case .sensitiveClearOnly = PasteboardGuard.classifyRawPasteboardItems([extTransientItem]) {
+        // expected
+    } else {
+        try assertPG(false, "v6 external transientType must map to .sensitiveClearOnly")
+    }
+    let ownRestoredItem = NSPasteboardItem()
+    _ = ownRestoredItem.setString("restored_user", forType: .string)
+    _ = ownRestoredItem.setData(Data(), forType: PasteboardGuard.transientType)
+    _ = ownRestoredItem.setData(Data(), forType: PasteboardGuard.ownRestoredMarker)
+    try assertPG(PasteboardGuard.classifyRawPasteboardItems([ownRestoredItem]) == nil, "v6 ownRestoredMarker stays capturable")
+
+    // Strict capture: proprietary-only rejected; missing promised whitelist data rejected; multi-UTI rich text allowed
+    let strictPb = NSPasteboard(name: NSPasteboard.Name("avi.selfcheck.v6strict.\(ProcessInfo.processInfo.processIdentifier).\(monotonicMs())"))
+    defer { strictPb.releaseGlobally() }
+    strictPb.clearContents()
+    let propItem = NSPasteboardItem()
+    _ = propItem.setData(Data([1, 2, 3]), forType: NSPasteboard.PasteboardType("com.example.proprietary.blob"))
+    try assertPG(strictPb.writeObjects([propItem]), "v6 seed proprietary-only item")
+    if case .unpreserved = PasteboardGuard.captureCurrentReadOnly(pasteboardName: strictPb.name, maxSnapshotBytes: 4096, strict: true) {
+        // expected
+    } else {
+        try assertPG(false, "v6 strict capture must reject proprietary-only item")
+    }
+    strictPb.clearContents()
+    let richMultiItem = NSPasteboardItem()
+    _ = richMultiItem.setString("web_clip", forType: .string)
+    _ = richMultiItem.setData(Data("<i>web</i>".utf8), forType: .html)
+    _ = richMultiItem.setData(Data([9, 8, 7]), forType: NSPasteboard.PasteboardType("org.chromium.source-custom-data"))
+    try assertPG(strictPb.writeObjects([richMultiItem]), "v6 seed multi-UTI rich text")
+    if case .items(let capItems) = PasteboardGuard.captureCurrentReadOnly(pasteboardName: strictPb.name, maxSnapshotBytes: 4096, strict: true),
+       capItems.count == 1, !capItems[0].isEmpty {
+        // expected
+    } else {
+        try assertPG(false, "v6 strict capture must allow rich text carrying extra proprietary UTI")
+    }
+    final class NilPngDataProvider: NSObject, NSPasteboardItemDataProvider {
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            if type == .string {
+                _ = item.setString("partial_ok", forType: .string)
+            }
+            // Deliberately provide no data for .png so item.data returns nil.
+        }
+    }
+    strictPb.clearContents()
+    let nilPngProvider = NilPngDataProvider()
+    let nilPngItem = NSPasteboardItem()
+    _ = nilPngItem.setDataProvider(nilPngProvider, forTypes: [.string, .png])
+    try assertPG(strictPb.writeObjects([nilPngItem]), "v6 seed partial nil-data promised item")
+    if case .unpreserved = PasteboardGuard.captureCurrentReadOnly(pasteboardName: strictPb.name, maxSnapshotBytes: 4096, strict: true) {
+        // expected
+    } else {
+        try assertPG(false, "v6 strict capture must reject declared whitelist type returning nil data")
+    }
+    if case .items(_) = PasteboardGuard.captureCurrentReadOnly(pasteboardName: strictPb.name, maxSnapshotBytes: 4096, strict: false) {
+        // expected: direct non-strict mode still preserves available string data
+    } else {
+        try assertPG(false, "v6 non-strict capture still preserves available whitelist entries")
+    }
+
+    // writeTransientDetailed: .clipboardChanged on concurrent write + best-effort snap restore on writeObjects failure
+    let wtPb = NSPasteboard(name: NSPasteboard.Name("avi.selfcheck.v6wt.\(ProcessInfo.processInfo.processIdentifier).\(monotonicMs())"))
+    let wtGuard = PasteboardGuard(pasteboard: wtPb, restoreDelayMs: 500)
+    defer {
+        wtGuard.shutdown()
+        wtPb.releaseGlobally()
+    }
+    wtPb.clearContents()
+    _ = wtPb.setString("orig_items_val", forType: .string)
+    let itemsSnap: PasteboardGuard.ClipSnap = .items([[(.string, Data("orig_items_val".utf8))]])
+    let chgRes = wtGuard.writeTransientDetailed("voice_race", snap: itemsSnap, afterWriteHook: {
+        wtPb.clearContents()
+        _ = wtPb.setString("user_new_copy", forType: .string)
+    })
+    try assertPG(chgRes == .clipboardChanged && !wtGuard.restorePending && wtPb.string(forType: .string) == "user_new_copy", "v6 writeTransientDetailed concurrent external write returns .clipboardChanged")
+
+    let failItemsRes = wtGuard.writeTransientDetailed("voice_fail", snap: itemsSnap, writeObjectsOverride: { _ in false })
+    try assertPG(failItemsRes == .failed && !wtGuard.restorePending && wtPb.string(forType: .string) == "orig_items_val", "v6 writeTransientDetailed writeObjects failure best-effort restores .items snap")
+
+    let (_, fbOrigId) = wtGuard.writePersistentFallback("orig_fb_val")
+    try assertPG(fbOrigId != nil && wtGuard.activeFallbackId == fbOrigId!, "v6 seed fallback for writeObjects failure restore")
+    let failFbRes = wtGuard.writeTransientDetailed("voice_fail_fb", snap: .plainFallback(text: "orig_fb_val", fallbackId: fbOrigId!), writeObjectsOverride: { _ in false })
+    try assertPG(failFbRes == .failed && !wtGuard.restorePending && wtPb.string(forType: .string) == "orig_fb_val" && wtGuard.activeFallbackId == fbOrigId!, "v6 writeTransientDetailed writeObjects failure best-effort restores .plainFallback and rebinds activeFallbackId")
+
+    // Direct-paste flushPendingRestore still clears .sensitiveClearOnly via .currentHostOnly
+    try assertPG(wtGuard.writeTransientDetailed("voice_sens", snap: .sensitiveClearOnly) == .ok && wtGuard.restorePending, "v6 direct writeTransientDetailed accepts .sensitiveClearOnly")
+    try assertPG(wtGuard.flushPendingRestore() && (wtPb.pasteboardItems ?? []).isEmpty, "v6 flushPendingRestore clears .sensitiveClearOnly")
+
+    // Deferred paste noFallbackWrite=true full failure matrix + post-Cmd+V promotePendingRestoreToClearOnly
+    let dpPb = NSPasteboard(name: NSPasteboard.Name("avi.selfcheck.v6dp.\(ProcessInfo.processInfo.processIdentifier).\(monotonicMs())"))
+    let dpGuard = PasteboardGuard(pasteboard: dpPb, restoreDelayMs: 500)
+    defer {
+        dpGuard.shutdown()
+        dpPb.releaseGlobally()
+    }
+    let grokExp = PasteFocusExpectation(bundleId: "com.anysphere.sand", process: "Grok Bot", pid: 47344, hwnd: 200874)
+    let matchedGrokFocus: () -> PasteFocusSnapshot = {
+        evaluatePasteFocusMatch(
+            expectation: grokExp,
+            curName: "Grok Bot",
+            curBundleId: "com.anysphere.sand",
+            curPid: 47344,
+            curHwnd: 200874,
+            appInstances: 1,
+            requireSingleInstance: true
+        )
+    }
+
+    func runDeferredCase(
+        label: String,
+        options: ManagedPasteOptions,
+        deadlineMonoMs: UInt64? = nil,
+        focusProvider: @escaping () -> PasteFocusSnapshot = matchedGrokFocus,
+        hotkeyHeld: Bool = false,
+        mousePressed: Bool = false,
+        keyCountAvail: Bool = true,
+        curPasteSeq: Int = 0,
+        curKeyDown: Int = 100,
+        curMouseDown: Int = 42,
+        prepareFail: Bool = false
+    ) throws -> (outcome: ManagedPasteOutcome, postCount: Int) {
+        var postCount = 0
+        var captured: ManagedPasteOutcome?
+        runManagedPastePipeline(
+            pasteText: "deferred_voice_text",
+            expectation: grokExp,
+            deadlineMonoMs: deadlineMonoMs ?? (monotonicMs() &+ 2500),
+            pasteboardGuard: dpGuard,
+            options: options,
+            checkFocus: focusProvider,
+            isHotkeyOrModifierHeld: { hotkeyHeld },
+            isMouseButtonPressed: { mousePressed },
+            isKeyCountAvailable: { keyCountAvail },
+            currentPasteShortcutSeq: { curPasteSeq },
+            currentKeyDownCount: { curKeyDown },
+            currentMouseDownCount: { curMouseDown },
+            probeAxTitleAsync: { _, _, done in done("") },
+            prepareCmdV: {
+                if prepareFail { return nil }
+                return { postCount += 1 }
+            },
+            completion: { out in captured = out }
+        )
+        let lim = Date().addingTimeInterval(2.5)
+        while captured == nil && Date() < lim {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+        }
+        guard let out = captured else {
+            throw NSError(domain: "SelfCheck", code: 33, userInfo: [NSLocalizedDescriptionKey: "\(label): deferred pipeline timed out"])
+        }
+        return (out, postCount)
+    }
+
+    let baseOpts = ManagedPasteOptions(
+        noFallbackWrite: true,
+        requireRestorableSnapshot: true,
+        clearAfterPasteIfFallbackId: 0,
+        expectedKeyDownCount: 100,
+        expectedPasteShortcutSeq: 0,
+        expectedMouseDownCount: 42
+    )
+
+    // Seed an active fallback so we verify zero-write preservation across every failure path
+    let (_, seedFbId) = dpGuard.writePersistentFallback("keep_prior_fb_untouched")
+    try assertPG(seedFbId != nil, "v6 seed prior fallback")
+    let seedCc = dpPb.changeCount
+
+    func assertZeroWriteFailure(_ label: String, _ res: (outcome: ManagedPasteOutcome, postCount: Int), expectedReason: String) throws {
+        try assertPG(res.outcome.ok && !res.outcome.posted && !res.outcome.clipboard && res.outcome.clipSeq == nil, "\(label): expected ok=true posted=false clipboard=false clipSeq=nil")
+        try assertPG(res.outcome.reason == expectedReason, "\(label): expected reason=\(expectedReason) got \(res.outcome.reason)")
+        try assertPG(res.postCount == 0, "\(label): must NOT post Cmd+V")
+        try assertPG(dpPb.changeCount == seedCc && dpPb.string(forType: .string) == "keep_prior_fb_untouched" && dpGuard.activeFallbackId == seedFbId!, "\(label): must NOT mutate clipboard or fallback tracking")
+    }
+
+    try assertZeroWriteFailure("v6_focus_changed_pid", try runDeferredCase(
+        label: "v6_focus_changed_pid",
+        options: baseOpts,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: grokExp, curName: "Grok Bot", curBundleId: "com.anysphere.sand", curPid: 99999, curHwnd: 200874, appInstances: 1, requireSingleInstance: true)
+        }
+    ), expectedReason: "focus_changed")
+
+    try assertZeroWriteFailure("v6_focus_changed_empty_bundle", try runDeferredCase(
+        label: "v6_focus_changed_empty_bundle",
+        options: baseOpts,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: grokExp, curName: "Grok Bot", curBundleId: "", curPid: 47344, curHwnd: 200874, appInstances: 1, requireSingleInstance: true)
+        }
+    ), expectedReason: "focus_changed")
+
+    try assertZeroWriteFailure("v6_multi_instance", try runDeferredCase(
+        label: "v6_multi_instance",
+        options: baseOpts,
+        focusProvider: {
+            evaluatePasteFocusMatch(expectation: grokExp, curName: "Grok Bot", curBundleId: "com.anysphere.sand", curPid: 47344, curHwnd: 200874, appInstances: 2, requireSingleInstance: true)
+        }
+    ), expectedReason: "multi_instance")
+
+    try assertZeroWriteFailure("v6_input_held_mod", try runDeferredCase(label: "v6_input_held_mod", options: baseOpts, hotkeyHeld: true), expectedReason: "input_held")
+    try assertZeroWriteFailure("v6_input_held_mouse", try runDeferredCase(label: "v6_input_held_mouse", options: baseOpts, mousePressed: true), expectedReason: "input_held")
+    try assertZeroWriteFailure("v6_key_count_unavail", try runDeferredCase(label: "v6_key_count_unavail", options: baseOpts, keyCountAvail: false), expectedReason: "key_count_unavailable")
+    // paste_shortcut_activity MUST precede key_activity when both counters advanced!
+    try assertZeroWriteFailure("v6_paste_shortcut_precedence", try runDeferredCase(label: "v6_paste_shortcut_precedence", options: baseOpts, curPasteSeq: 1, curKeyDown: 101), expectedReason: "paste_shortcut_activity")
+    try assertZeroWriteFailure("v6_key_activity", try runDeferredCase(label: "v6_key_activity", options: baseOpts, curKeyDown: 101), expectedReason: "key_activity")
+    try assertZeroWriteFailure("v6_mouse_activity", try runDeferredCase(label: "v6_mouse_activity", options: baseOpts, curMouseDown: 43), expectedReason: "mouse_activity")
+    try assertZeroWriteFailure("v6_cgevent_failed", try runDeferredCase(label: "v6_cgevent_failed", options: baseOpts, prepareFail: true), expectedReason: "cgevent_failed")
+    try assertZeroWriteFailure("v6_deadline_exceeded", try runDeferredCase(label: "v6_deadline_exceeded", options: baseOpts, deadlineMonoMs: 1), expectedReason: "paste_deadline_exceeded")
+
+    // Mid-read clipboard change under noFallbackWrite=true returns clipboard_changed without touching clipboard
+    let gateClipChg = executeManagedPasteGate(
+        pasteText: "deferred_voice_text",
+        expectation: grokExp,
+        deadlineMonoMs: monotonicMs() &+ 2500,
+        preChangeCount: seedCc - 1,
+        snap: .plainFallback(text: "keep_prior_fb_untouched", fallbackId: seedFbId!),
+        probedTitle: nil,
+        probedPid: 0,
+        probedHwnd: 0,
+        pasteboardGuard: dpGuard,
+        options: baseOpts,
+        checkFocus: matchedGrokFocus,
+        isHotkeyOrModifierHeld: { false },
+        isMouseButtonPressed: { false },
+        isKeyCountAvailable: { true },
+        currentPasteShortcutSeq: { 0 },
+        currentKeyDownCount: { 100 },
+        currentMouseDownCount: { 42 },
+        prepareCmdV: { { } }
+    )
+    try assertZeroWriteFailure("v6_clipboard_changed_mid_read", (gateClipChg, 0), expectedReason: "clipboard_changed")
+
+    // Password-manager concealed clipboard -> unrestorable_snapshot (zero write!)
+    dpGuard.cancelPendingRestore()
+    dpPb.clearContents()
+    let pmItem = NSPasteboardItem()
+    _ = pmItem.setString("1password_secret", forType: .string)
+    _ = pmItem.setData(Data(), forType: PasteboardGuard.concealedType)
+    try assertPG(dpPb.writeObjects([pmItem]), "v6 seed concealed clipboard")
+    let pmCc = dpPb.changeCount
+    let pmRes = try runDeferredCase(label: "v6_unrestorable_concealed", options: baseOpts)
+    try assertPG(pmRes.outcome.ok && !pmRes.outcome.posted && !pmRes.outcome.clipboard && pmRes.outcome.reason == "unrestorable_snapshot" && pmRes.postCount == 0 && dpPb.changeCount == pmCc && dpPb.string(forType: .string) == "1password_secret", "v6 concealed clipboard yields unrestorable_snapshot with zero write")
+
+    // Pre-injection abort preserves fallback; successful paste promotes ONLY matching fallback_id AFTER postCmdV()
+    let (_, slotAFbId) = dpGuard.writePersistentFallback("slot_a_text")
+    try assertPG(slotAFbId != nil, "v6 seed slot A fallback")
+    let optsClearA = ManagedPasteOptions(
+        noFallbackWrite: true,
+        requireRestorableSnapshot: true,
+        clearAfterPasteIfFallbackId: slotAFbId!,
+        expectedKeyDownCount: 100,
+        expectedPasteShortcutSeq: 0,
+        expectedMouseDownCount: 42
+    )
+    let abortBeforePost = try runDeferredCase(label: "v6_abort_preserves_fb", options: optsClearA, prepareFail: true)
+    try assertPG(!abortBeforePost.outcome.posted && abortBeforePost.outcome.reason == "cgevent_failed" && dpGuard.activeFallbackId == slotAFbId! && dpPb.string(forType: .string) == "slot_a_text", "v6 pre-injection abort must NOT promote or clear fallback A")
+
+    // Success: clearAfterPasteIfFallbackId matches -> promotes AFTER postCmdV() -> flush clears clipboard
+    let okClearA = try runDeferredCase(label: "v6_success_promotes_matching_fb", options: optsClearA)
+    try assertPG(okClearA.outcome.ok && okClearA.outcome.posted && okClearA.outcome.clipboard && okClearA.outcome.reason == "ok" && okClearA.postCount == 1, "v6 deferred paste succeeded")
+    try assertPG(dpGuard.restorePending, "v6 deferred paste armed restore timer")
+    // While restorePending is true, a second deferred paste MUST return restore_pending without interrupting timer
+    let busyRes = try runDeferredCase(label: "v6_restore_pending_reject", options: baseOpts)
+    try assertPG(!busyRes.outcome.posted && !busyRes.outcome.clipboard && busyRes.outcome.reason == "restore_pending" && busyRes.postCount == 0 && dpGuard.restorePending, "v6 restore_pending refuses without interrupting active restore")
+    try assertPG(dpGuard.flushPendingRestore() && (dpPb.pasteboardItems ?? []).isEmpty && dpGuard.activeFallbackId == 0, "v6 promoted fallback A flushed to empty clipboard")
+
+    // Success when clipboard holds ANOTHER slot's fallback B -> must NOT promote B; flush preserves B's fallbackId!
+    let (_, slotBFbId) = dpGuard.writePersistentFallback("slot_b_other_text")
+    try assertPG(slotBFbId != nil && slotBFbId! != slotAFbId!, "v6 seed slot B fallback")
+    let okKeepB = try runDeferredCase(label: "v6_success_keeps_other_fb", options: optsClearA)
+    try assertPG(okKeepB.outcome.posted && okKeepB.postCount == 1 && dpGuard.restorePending, "v6 deferred paste over slot B succeeded")
+    try assertPG(dpGuard.flushPendingRestore() && dpPb.string(forType: .string) == "slot_b_other_text" && dpGuard.activeFallbackId == slotBFbId!, "v6 non-matching slot B fallback preserved with original fallbackId")
+
+    // Reply payload formatting carries consumed_fallback_ids even when clip == false (noFallbackWrite failure)
+    let noFbPayload = buildPasteCmdVReplyPayload(
+        seqId: 77,
+        ok: true,
+        posted: false,
+        clip: false,
+        reason: "accessibility_denied",
+        fgName: "",
+        clipSeq: nil,
+        pasteShortcutSeq: nil,
+        consumedFallbackIds: [slotBFbId!]
+    )
+    try assertPG((noFbPayload["clipboard"] as? Bool) == false && (noFbPayload["reason"] as? String) == "accessibility_denied" && (noFbPayload["consumed_fallback_ids"] as? [Int]) == [slotBFbId!], "v6 noFallbackWrite failure reply carries clipboard=false and consumed_fallback_ids")
 
     return checks
 }

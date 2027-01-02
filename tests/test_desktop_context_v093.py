@@ -230,7 +230,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
         self.assertFalse(is_antigravity_ide_window(ForegroundWindow(51, "Cursor", "x")))
 
     def test_macos_ax_document_shim_and_osascript_compat(self) -> None:
-        self.assertEqual(SHIM_SCHEMA_VERSION, 5)
+        self.assertEqual(SHIM_SCHEMA_VERSION, 6)
         shim_src = read_mac_shim_source()
         self.assertIn("kAXDocumentAttribute", shim_src)
         self.assertNotIn("import Carbon", shim_src)
@@ -2708,7 +2708,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                     pasted_texts.append("cmd_v")
                     return True, "ok", "ChatGPT"
 
-                # (i) Same hwnd switches to cloud ChatGPT chat -> intercepted, clipboard only, focus_changed
+                # (i) Same hwnd switches to cloud ChatGPT chat -> intercepted, clipboard only, session_conflict
                 cloud_fg = ForegroundWindow(901, "ChatGPT", "Casual Cloud Question", bundle_id="com.openai.codex")
                 with mock.patch.object(plat, "get_foreground_window", return_value=cloud_fg), mock.patch.object(
                     plat, "_query_paste_foreground_window", return_value=cloud_fg
@@ -2723,14 +2723,14 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 assert res_cloud_drift.paste is not None
                 self.assertFalse(res_cloud_drift.paste.pasted)
                 self.assertTrue(res_cloud_drift.paste.clipboard)
-                self.assertEqual(res_cloud_drift.paste.reason, "focus_changed")
+                self.assertEqual(res_cloud_drift.paste.reason, "session_conflict")
                 sum_cd = build_pipeline_summary(1, res_cloud_drift)
                 self.assertEqual(sum_cd["delivery_status"], "copied")
-                self.assertEqual(sum_cd["paste_reason"], "focus_changed")
+                self.assertEqual(sum_cd["paste_reason"], "session_conflict")
                 self.assertEqual(pasted_texts, [])
                 self.assertEqual(len(copied_texts), 1)
 
-                # (ii) Same hwnd switches to ANOTHER local Codex thread -> intercepted, clipboard only, focus_changed
+                # (ii) Same hwnd switches to ANOTHER local Codex thread -> intercepted, clipboard only, session_conflict
                 other_fg = ForegroundWindow(901, "ChatGPT", "Inspect BetaCore Metrics", bundle_id="com.openai.codex")
                 with mock.patch.object(plat, "get_foreground_window", return_value=other_fg), mock.patch.object(
                     plat, "_query_paste_foreground_window", return_value=other_fg
@@ -2745,7 +2745,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 assert res_other_drift.paste is not None
                 self.assertFalse(res_other_drift.paste.pasted)
                 self.assertTrue(res_other_drift.paste.clipboard)
-                self.assertEqual(res_other_drift.paste.reason, "focus_changed")
+                self.assertEqual(res_other_drift.paste.reason, "session_conflict")
                 self.assertEqual(build_pipeline_summary(2, res_other_drift)["delivery_status"], "copied")
                 self.assertEqual(pasted_texts, [])
 
@@ -2813,7 +2813,7 @@ class DesktopGuiContextV093Tests(unittest.TestCase):
                 assert res_key_wait_drift.paste is not None
                 self.assertFalse(res_key_wait_drift.paste.pasted)
                 self.assertTrue(res_key_wait_drift.paste.clipboard)
-                self.assertEqual(res_key_wait_drift.paste.reason, "focus_changed")
+                self.assertEqual(res_key_wait_drift.paste.reason, "session_conflict")
                 self.assertEqual(build_pipeline_summary(5, res_key_wait_drift)["delivery_status"], "copied")
                 self.assertEqual(len(pasted_texts), 1)
                 self.assertEqual(mock_fg.call_count, 2)

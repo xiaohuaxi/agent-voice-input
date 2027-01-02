@@ -115,16 +115,18 @@ func shouldProbeAxForEventKind(_ kind: String) -> Bool {
 let kGhosttyBundleId = "com.mitchellh.ghostty"
 let kAppleTerminalBundleId = "com.apple.Terminal"
 let kITerm2BundleId = "com.googlecode.iterm2"
+let kGrokBotBundleId = "com.anysphere.sand"
 
-private let kInstanceCountedTerminalBundles: [String: String] = [
+private let kInstanceCountedBundles: [String: String] = [
     "com.mitchellh.ghostty": kGhosttyBundleId,
     "com.apple.terminal": kAppleTerminalBundleId,
     "com.googlecode.iterm2": kITerm2BundleId,
+    "com.anysphere.sand": kGrokBotBundleId,
 ]
 
 func canonicalInstanceCountedBundleId(_ bundleId: String) -> String? {
     let norm = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return kInstanceCountedTerminalBundles[norm]
+    return kInstanceCountedBundles[norm]
 }
 
 func isGhosttyBundleId(_ bundleId: String) -> Bool {

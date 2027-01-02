@@ -6,8 +6,22 @@ private let kPbReadyByte: UInt8 = 0x52 // 'R'
 private let kPbStatusItems: UInt8 = 0
 private let kPbStatusClearOnly: UInt8 = 1
 let kPbStatusNone: UInt8 = 2
+let kPbStatusSensitiveClearOnly: UInt8 = 3
+let kPbReqFlagStrict: UInt32 = 0x8000_0000
 let kPbMaxItems = 4096
 private let kPbMaxEntriesPerItem = 64
+
+func encodePasteboardRequestWord(maxSnapshotBytes: Int, strict: Bool) -> UInt32 {
+    let clampedMax = max(1, min(maxSnapshotBytes, PasteboardGuard.defaultMaxSnapshotBytes))
+    return UInt32(clampedMax) | (strict ? kPbReqFlagStrict : 0)
+}
+
+func decodePasteboardRequestWord(_ rawWord: UInt32) -> (maxSnapshotBytes: Int, strict: Bool) {
+    let strict = (rawWord & kPbReqFlagStrict) != 0
+    let rawMax = rawWord & ~kPbReqFlagStrict
+    let clampedMax = max(1, min(Int(rawMax), PasteboardGuard.defaultMaxSnapshotBytes))
+    return (clampedMax, strict)
+}
 
 func resolveCurrentExecutablePath() -> String {
     var bufSize: UInt32 = 0
@@ -196,6 +210,8 @@ func encodePasteboardResponse(
         }
     case .clearOnly:
         statusByte = kPbStatusClearOnly
+    case .sensitiveClearOnly:
+        statusByte = kPbStatusSensitiveClearOnly
     case .readFailed, .ownTransient, .unpreserved:
         statusByte = kPbStatusNone
     }
@@ -213,6 +229,8 @@ func decodePasteboardResponse(
     switch statusByte {
     case kPbStatusClearOnly:
         return .some(.clearOnly)
+    case kPbStatusSensitiveClearOnly:
+        return .some(.sensitiveClearOnly)
     case kPbStatusNone:
         return .some(nil)
     case kPbStatusItems:
@@ -453,6 +471,7 @@ private final class PasteboardWorkerClient {
 
     func requestSnapshotAsync(
         maxSnapshotBytes: Int,
+        strict: Bool = false,
         readTimeoutMs: UInt64,
         overallDeadlineMonoMs: UInt64,
         completion: @escaping (PasteboardGuard.ClipSnap?) -> Void
@@ -499,7 +518,7 @@ private final class PasteboardWorkerClient {
             let clampedMax = max(1, min(maxSnapshotBytes, PasteboardGuard.defaultMaxSnapshotBytes))
             var reqBytes = Data()
             reqBytes.reserveCapacity(4)
-            appendBigEndianUInt32(&reqBytes, UInt32(clampedMax))
+            appendBigEndianUInt32(&reqBytes, encodePasteboardRequestWord(maxSnapshotBytes: clampedMax, strict: strict))
 
             let maxAllowedPayload = clampedMax + 1024 * 1024
             if writeAll(fd: handle.inFd, data: reqBytes),
@@ -550,6 +569,7 @@ final class PasteboardGuard {
 
     enum ClipSnap {
         case clearOnly
+        case sensitiveClearOnly
         case plainFallback(text: String, fallbackId: Int)
         case items([[(NSPasteboard.PasteboardType, Data)]])
     }
@@ -557,9 +577,26 @@ final class PasteboardGuard {
     enum ReadOnlyCaptureOutcome {
         case items([[(NSPasteboard.PasteboardType, Data)]])
         case clearOnly
+        case sensitiveClearOnly
         case readFailed
         case ownTransient
         case unpreserved
+    }
+
+    enum TransientWriteResult: Equatable {
+        case ok
+        case failed
+        case clipboardChanged
+    }
+
+    static func isSnapRestorableForDeferredPaste(_ snap: ClipSnap?) -> Bool {
+        guard let snap = snap else { return false }
+        switch snap {
+        case .clearOnly, .plainFallback, .items:
+            return true
+        case .sensitiveClearOnly:
+            return false
+        }
     }
 
     // All mutable state below and all pasteboard writes MUST remain strictly on DispatchQueue.main.
@@ -684,6 +721,20 @@ final class PasteboardGuard {
         return false
     }
 
+    @discardableResult
+    func promotePendingRestoreToClearOnly(_ targetFallbackId: Int) -> Bool {
+        guard targetFallbackId > 0 else { return false }
+        guard restorePending,
+              case .plainFallback(_, let fbId)? = savedSnap,
+              fbId == targetFallbackId,
+              savedFallbackId == targetFallbackId else {
+            return false
+        }
+        savedSnap = .clearOnly
+        savedFallbackId = 0
+        return true
+    }
+
     static func classifyRawPasteboardItems(_ rawItems: [NSPasteboardItem]?) -> ReadOnlyCaptureOutcome? {
         guard let items = rawItems else {
             // Apple docs: pasteboardItems == nil means read failure, NEVER empty board.
@@ -695,13 +746,13 @@ final class PasteboardGuard {
         for item in items {
             let itemTypes = item.types
             if itemTypes.contains(Self.concealedType) {
-                return .clearOnly
+                return .sensitiveClearOnly
             }
             if itemTypes.contains(Self.ownTransientMarker) {
                 return .ownTransient
             }
             if itemTypes.contains(Self.transientType) && !itemTypes.contains(Self.ownRestoredMarker) {
-                return .clearOnly
+                return .sensitiveClearOnly
             }
         }
         return nil
@@ -710,7 +761,8 @@ final class PasteboardGuard {
     // Pure read-only snapshot invoked strictly on the isolated --pasteboard-worker main thread.
     static func captureCurrentReadOnly(
         pasteboardName: NSPasteboard.Name,
-        maxSnapshotBytes: Int
+        maxSnapshotBytes: Int,
+        strict: Bool = false
     ) -> ReadOnlyCaptureOutcome {
         let pb = NSPasteboard(name: pasteboardName)
         let rawItems = pb.pasteboardItems
@@ -733,14 +785,23 @@ final class PasteboardGuard {
                 let maybeData: Data? = autoreleasepool {
                     item.data(forType: t)
                 }
-                guard let d = maybeData else { continue }
+                guard let d = maybeData else {
+                    if strict {
+                        return .unpreserved
+                    }
+                    continue
+                }
                 if d.count > maxSnapshotBytes || (totalBytes + d.count) > maxSnapshotBytes {
                     return .unpreserved
                 }
                 totalBytes += d.count
                 entries.append((t, d))
             }
-            if !entries.isEmpty {
+            if entries.isEmpty {
+                if strict {
+                    return .unpreserved
+                }
+            } else {
                 captured.append(entries)
             }
         }
@@ -785,6 +846,7 @@ final class PasteboardGuard {
 
     func captureSnapshotAsync(
         deadlineMonoMs: UInt64,
+        strict: Bool = false,
         completion: @escaping (_ preChangeCount: Int, _ snap: ClipSnap?) -> Void
     ) {
         let pb = pasteboardProvider()
@@ -805,6 +867,7 @@ final class PasteboardGuard {
         }
         workerClient.requestSnapshotAsync(
             maxSnapshotBytes: maxSnapshotBytes,
+            strict: strict,
             readTimeoutMs: maxCaptureMs,
             overallDeadlineMonoMs: deadlineMonoMs
         ) { snap in
@@ -814,25 +877,59 @@ final class PasteboardGuard {
         }
     }
 
-    func writeTransient(
+    private func restoreSnapOnFailedTransientWrite(
+        _ snap: ClipSnap?,
+        expectedChangeCount: Int,
+        pasteboard pb: NSPasteboard
+    ) {
+        guard let snap = snap, pb.changeCount == expectedChangeCount else { return }
+        switch snap {
+        case .clearOnly, .sensitiveClearOnly:
+            break
+        case .plainFallback(let text, let fbId):
+            let ownedCount = pb.clearContents()
+            let wrote = text.isEmpty ? true : pb.setString(text, forType: .string)
+            if wrote && !text.isEmpty && fbId > 0 && pb.changeCount == ownedCount {
+                currentFallbackId = fbId
+                currentFallbackSeq = ownedCount
+                currentFallbackText = text
+            }
+        case .items(let itemList):
+            let rebuilt = Self.buildRestoreItems(from: itemList)
+            guard !rebuilt.isEmpty, pb.changeCount == expectedChangeCount else { return }
+            _ = pb.prepareForNewContents(with: .currentHostOnly)
+            _ = pb.writeObjects(rebuilt)
+        }
+    }
+
+    func writeTransientDetailed(
         _ text: String,
         snap: ClipSnap?,
-        afterWriteHook: (() -> Void)? = nil
-    ) -> Bool {
+        afterWriteHook: (() -> Void)? = nil,
+        writeObjectsOverride: (([NSPasteboardItem]) -> Bool)? = nil
+    ) -> TransientWriteResult {
         let item = NSPasteboardItem()
         guard item.setString(text, forType: .string),
               item.setData(Data(), forType: Self.transientType),
               item.setData(Data(), forType: Self.autoGeneratedType),
               item.setData(Data(), forType: Self.ownTransientMarker) else {
-            return false
+            return .failed
         }
         cancelPendingRestore()
         clearActiveFallbackTracking()
         let pb = pasteboardProvider()
         let clearedChangeCount = pb.prepareForNewContents(with: .currentHostOnly)
-        guard pb.writeObjects([item]) else {
+        let wroteOk = writeObjectsOverride?([item]) ?? pb.writeObjects([item])
+        guard wroteOk else {
             writtenChangeCount = -1
-            return false
+            savedSnap = nil
+            savedFallbackId = 0
+            restorePending = false
+            if pb.changeCount != clearedChangeCount {
+                return .clipboardChanged
+            }
+            restoreSnapOnFailedTransientWrite(snap, expectedChangeCount: clearedChangeCount, pasteboard: pb)
+            return .failed
         }
         afterWriteHook?()
         if pb.changeCount != clearedChangeCount {
@@ -842,7 +939,7 @@ final class PasteboardGuard {
             savedSnap = nil
             savedFallbackId = 0
             restorePending = false
-            return false
+            return .clipboardChanged
         }
         writtenChangeCount = clearedChangeCount
         savedSnap = snap
@@ -852,7 +949,15 @@ final class PasteboardGuard {
             savedFallbackId = 0
         }
         restorePending = (snap != nil)
-        return true
+        return .ok
+    }
+
+    func writeTransient(
+        _ text: String,
+        snap: ClipSnap?,
+        afterWriteHook: (() -> Void)? = nil
+    ) -> Bool {
+        writeTransientDetailed(text, snap: snap, afterWriteHook: afterWriteHook) == .ok
     }
 
     func armPendingRestoreTimer() {
@@ -900,7 +1005,7 @@ final class PasteboardGuard {
             return false
         }
         switch snap {
-        case .clearOnly:
+        case .clearOnly, .sensitiveClearOnly:
             _ = pb.prepareForNewContents(with: .currentHostOnly)
             return true
         case .plainFallback(let text, let fbId):
@@ -943,13 +1048,14 @@ func runPasteboardWorker(pasteboardName: String?) -> Int32 {
             let keepRunning = autoreleasepool { () -> Bool in
                 guard let reqData = readExact(fd: STDIN_FILENO, count: 4),
                       getppid() == parentPid,
-                      let rawMax = readBigEndianUInt32(reqData, at: 0) else {
+                      let rawWord = readBigEndianUInt32(reqData, at: 0) else {
                     return false
                 }
-                let maxBytes = max(1, min(Int(rawMax), PasteboardGuard.defaultMaxSnapshotBytes))
+                let (maxBytes, strict) = decodePasteboardRequestWord(rawWord)
                 let outcome = PasteboardGuard.captureCurrentReadOnly(
                     pasteboardName: targetName,
-                    maxSnapshotBytes: maxBytes
+                    maxSnapshotBytes: maxBytes,
+                    strict: strict
                 )
                 let (respHeader, respPayload) = encodePasteboardResponse(outcome: outcome)
                 guard writeAll(fd: STDOUT_FILENO, data: respHeader) else {

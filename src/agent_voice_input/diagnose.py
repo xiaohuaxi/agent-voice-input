@@ -361,6 +361,7 @@ _DIAG_BOOL_FIELDS: frozenset[str] = frozenset(
         "switched_fallback",
         "pasted",
         "clipboard",
+        "deferred_armed",
         "is_single_hop_refined",
         "refiner_fast",
         "dry_run",

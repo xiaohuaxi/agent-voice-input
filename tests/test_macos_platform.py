@@ -1507,7 +1507,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     daemon_all.close()
 
     def test_mac_shim_static_invariants(self) -> None:
-        self.assertEqual(SHIM_SCHEMA_VERSION, 5)
+        self.assertEqual(SHIM_SCHEMA_VERSION, 6)
         self.assertTrue(MAC_SHIM_DIR.is_dir())
         self.assertEqual(len(list_mac_shim_sources()), 8)
         src = read_mac_shim_source()
@@ -1515,6 +1515,10 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         self.assertIn("AVI_INJECT_TAG", src)
         self.assertIn("paste_cmd_v", src)
         self.assertIn('"paste_clip"', src)
+        self.assertIn('"deferred_paste_clip"', src)
+        self.assertIn("kPbReqFlagStrict", src)
+        self.assertIn("kPbStatusSensitiveClearOnly", src)
+        self.assertIn("mouse_down_count", src)
         self.assertIn("final class PasteboardGuard", src)
         self.assertIn("static let defaultMaxSnapshotBytes = 10 * 1024 * 1024", src)
         self.assertIn("org.nspasteboard.TransientType", src)
@@ -1801,14 +1805,22 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         focus_idx = gate_src.index("let focus = checkFocus()")
         title_idx = gate_src.index("matchesPasteTitleExpectation(", focus_idx)
         held_idx = gate_src.index("isHotkeyOrModifierHeld()", title_idx)
-        write_idx = gate_src.index("pasteboardGuard.writeTransient(", held_idx)
+        paste_seq_idx = gate_src.index("expectedPasteShortcutSeq", held_idx)
+        key_down_idx = gate_src.index("expectedKeyDownCount", paste_seq_idx)
+        mouse_down_idx = gate_src.index("expectedMouseDownCount", key_down_idx)
+        write_idx = gate_src.index("pasteboardGuard.writeTransientDetailed(", mouse_down_idx)
         post_idx = gate_src.index("postCmdV()", write_idx)
-        arm_timer_idx = gate_src.index("pasteboardGuard.armPendingRestoreTimer()", post_idx)
+        promote_idx = gate_src.index("pasteboardGuard.promotePendingRestoreToClearOnly(", post_idx)
+        arm_timer_idx = gate_src.index("pasteboardGuard.armPendingRestoreTimer()", promote_idx)
         self.assertLess(focus_idx, title_idx)
         self.assertLess(title_idx, held_idx)
-        self.assertLess(held_idx, write_idx)
+        self.assertLess(held_idx, paste_seq_idx)
+        self.assertLess(paste_seq_idx, key_down_idx)
+        self.assertLess(key_down_idx, mouse_down_idx)
+        self.assertLess(mouse_down_idx, write_idx)
         self.assertLess(write_idx, post_idx)
-        self.assertLess(post_idx, arm_timer_idx)
+        self.assertLess(post_idx, promote_idx)
+        self.assertLess(promote_idx, arm_timer_idx)
         # item.data(forType:) must ONLY appear inside the isolated static captureCurrentReadOnly helper
         cg_src = (MAC_SHIM_DIR / "ClipboardGuard.swift").read_text(encoding="utf-8")
         pbg_start = cg_src.index("final class PasteboardGuard")
@@ -1826,7 +1838,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
         self.assertIn('"key_held"', src)
         py_macos_src = (_REPO_ROOT / "src" / "agent_voice_input" / "platform_macos.py").read_text(encoding="utf-8")
         self.assertNotIn("pbpaste", py_macos_src)
-        self.assertIn("SHIM_SCHEMA_VERSION = 5", py_macos_src)
+        self.assertIn("SHIM_SCHEMA_VERSION = 6", py_macos_src)
 
     def test_macos_coreaudio_fast_fail_busy_disconnect_and_seamless_respawn(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -6339,7 +6351,7 @@ class MacOSPlatformAndGhosttyTests(unittest.TestCase):
                     )
                 self.assertFalse(out_drift.pasted)
                 self.assertTrue(out_drift.clipboard)
-                self.assertEqual(out_drift.reason, "focus_changed")
+                self.assertEqual(out_drift.reason, "session_conflict")
                 self.assertEqual(paste_rpcs, [])
                 self.assertEqual([r.get("text") for r in clip_only_rpcs], ["本地对话文本"])
                 self.assertEqual(copied, [])
@@ -11903,8 +11915,8 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
         self.assertIn("static let defaultRestoreDelayMs = 2500", guard_src)
         self.assertEqual(
             guard_src.count("pb.prepareForNewContents(with: .currentHostOnly)"),
-            3,
-            "writeTransient + flushPendingRestore (.items and .clearOnly) must isolate to .currentHostOnly",
+            4,
+            "writeTransientDetailed + failed-write .items recovery + flushPendingRestore (.items and .clearOnly/.sensitiveClearOnly) must isolate to .currentHostOnly",
         )
         # Persistent fallback and .plainFallback restore must retain plain clearContents() (zero hidden markers)
         wf_start = guard_src.index("func writePersistentFallback(")
@@ -13900,6 +13912,385 @@ class MacOSOsaScriptCancellableTests(unittest.TestCase):
                 self.assertEqual(rpc_n5b, 3)
             finally:
                 plat_5b.close()
+
+
+class MacOSGrokBotDeferredClipboardTests(unittest.TestCase):
+    """Comprehensive unit tests for deliver_text session_conflict split and deferred_paste_clipboard."""
+
+    def _grok_win(self, *, hwnd: int = 200874, pid: int = 47344, app_instances: int = 1) -> ForegroundWindow:
+        return ForegroundWindow(
+            hwnd=hwnd,
+            process="Grok Bot",
+            title="Grok Bot",
+            bundle_id="com.anysphere.sand",
+            pid=pid,
+            app_instances=app_instances,
+        )
+
+    def test_deliver_text_same_window_verifier_session_conflict_vs_focus_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "c")
+            try:
+                plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                plat._shim_caps = frozenset({"paste_clip"})
+                plat._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+                plat.beep = lambda _k: None  # type: ignore[method-assign]
+                plat._shim_rpc = lambda payload, timeout_sec=5.0, **kw: (  # type: ignore[method-assign]
+                    {"ok": True, "hotkey_held": False}
+                    if payload.get("cmd") == "key_state"
+                    else {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "Grok Bot"}
+                )
+                orig = self._grok_win()
+
+                # 1) First check: same hwnd + verifier explicit False -> session_conflict
+                with mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig):
+                    out_sc1 = plat.deliver_text("a", seq_id=1, origin_window=orig, same_window_verifier=lambda _w: False)
+                self.assertEqual((out_sc1.pasted, out_sc1.clipboard, out_sc1.reason), (False, True, "session_conflict"))
+
+                # 2) First check: verifier raises exception -> focus_changed (never mislabelled session_conflict)
+                def _boom(_w: ForegroundWindow) -> bool:
+                    raise RuntimeError("disk_boom")
+
+                with mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig):
+                    out_exc = plat.deliver_text("a", seq_id=2, origin_window=orig, same_window_verifier=_boom)
+                self.assertEqual((out_exc.pasted, out_exc.clipboard, out_exc.reason), (False, True, "focus_changed"))
+
+                # 3) First check: verifier exceeds first_fg_dl -> focus_changed
+                clk = [100.0]
+
+                def _slow_first(_w: ForegroundWindow, *, deadline: float | None = None) -> bool:
+                    del deadline
+                    clk[0] += 10.0
+                    return False
+
+                setattr(_slow_first, "_accepts_deadline", True)
+                with (
+                    mock.patch("agent_voice_input.platform_macos.time.monotonic", side_effect=lambda: clk[0]),
+                    mock.patch("agent_voice_input.platform_common.time.monotonic", side_effect=lambda: clk[0]),
+                    mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig),
+                ):
+                    out_to1 = plat.deliver_text("a", seq_id=3, origin_window=orig, same_window_verifier=_slow_first)
+                self.assertEqual((out_to1.pasted, out_to1.clipboard, out_to1.reason), (False, True, "focus_changed"))
+
+                # 4) First check: focus left to another window -> focus_changed (even if verifier returns False)
+                other_win = ForegroundWindow(hwnd=999, process="Ghostty", title="zsh", bundle_id="com.mitchellh.ghostty", pid=88)
+                with mock.patch.object(plat, "_query_paste_foreground_window", return_value=other_win):
+                    out_away = plat.deliver_text("a", seq_id=4, origin_window=orig, same_window_verifier=lambda _w: False)
+                self.assertEqual((out_away.pasted, out_away.clipboard, out_away.reason), (False, True, "focus_changed"))
+
+                # 5) First check: hwnd == 0 (closed/unknown window) -> focus_changed
+                zero_win = self._grok_win(hwnd=0)
+                with mock.patch.object(plat, "_query_paste_foreground_window", return_value=zero_win):
+                    out_z = plat.deliver_text("a", seq_id=5, origin_window=zero_win, same_window_verifier=lambda _w: False)
+                self.assertEqual((out_z.pasted, out_z.clipboard, out_z.reason), (False, True, "focus_changed"))
+
+                # 6) Second recheck: verifier passes first check, raises on second -> focus_changed
+                calls = [0]
+
+                def _pass_then_boom(_w: ForegroundWindow) -> bool:
+                    calls[0] += 1
+                    if calls[0] == 1:
+                        return True
+                    raise RuntimeError("recheck_boom")
+
+                with mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig):
+                    out_exc2 = plat.deliver_text("a", seq_id=6, origin_window=orig, same_window_verifier=_pass_then_boom)
+                self.assertEqual((out_exc2.pasted, out_exc2.clipboard, out_exc2.reason), (False, True, "focus_changed"))
+
+                # 7) Second recheck: verifier passes twice, post_fg drifts -> focus_changed
+                fg_seq = iter([orig, orig, other_win])
+                with mock.patch.object(plat, "_query_paste_foreground_window", side_effect=lambda *, deadline=None: next(fg_seq)):
+                    out_post = plat.deliver_text("a", seq_id=7, origin_window=orig, same_window_verifier=lambda _w: True)
+                self.assertEqual((out_post.pasted, out_post.clipboard, out_post.reason), (False, True, "focus_changed"))
+            finally:
+                plat.close()
+
+    def test_deferred_paste_clipboard_caps_verifier_payload_and_error_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plat = MacOSPlatform(Config(), env={"HOME": td}, cache_dir=Path(td) / "c")
+            try:
+                fake_writer = object()
+                anchor = ("grokbot", "a1b2c3d4e5f6", "11111111-1111-4111-8111-111111111111")
+                orig = self._grok_win()
+                plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                plat._get_live_writer_for_instance = lambda sid: fake_writer if sid == 7 else None  # type: ignore[method-assign]
+
+                # 1) Missing deferred_paste_clip cap -> fail closed shim_unavailable, zero RPCs
+                rpcs: list[dict[str, Any]] = []
+                plat._shim_caps = frozenset({"paste_clip", "deferred_paste"})
+                plat._shim_rpc = lambda req, **kw: (rpcs.append(req), {"ok": True})[1]  # type: ignore[method-assign]
+                details: list[str] = []
+                res_cap = plat.deferred_paste_deliver(
+                    "hello",
+                    orig,
+                    seq_id=1,
+                    expected_fallback_id=789,
+                    shim_instance_id=7,
+                    desktop_session_anchor=anchor,
+                    same_window_verifier=lambda _w, **_kw: True,
+                    on_detail=details.append,
+                )
+                self.assertEqual(res_cap, ("aborted", False))
+                self.assertEqual(details, ["shim_unavailable"])
+                self.assertEqual(rpcs, [])
+
+                # Enable protocol v6 cap
+                plat._shim_caps = frozenset({"paste_clip", "deferred_paste", "deferred_paste_clip"})
+
+                # 2) Ineligible target / empty text / cancelled / missing verifier
+                details.clear()
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "", orig, seq_id=2, shim_instance_id=7, desktop_session_anchor=anchor,
+                        same_window_verifier=lambda _w: True, on_detail=details.append,
+                    ),
+                    ("aborted", False),
+                )
+                self.assertEqual(details[-1], "empty_text")
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "hi", orig, seq_id=3, shim_instance_id=7, desktop_session_anchor=None,
+                        same_window_verifier=lambda _w: True, on_detail=details.append,
+                    ),
+                    ("aborted", False),
+                )
+                self.assertEqual(details[-1], "ineligible_target")
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "hi", orig, seq_id=4, shim_instance_id=7, desktop_session_anchor=anchor,
+                        same_window_verifier=None, on_detail=details.append,
+                    ),
+                    ("aborted", False),
+                )
+                self.assertEqual(details[-1], "ineligible_target")
+
+                # 3) Verifier explicit mismatch before ver_dl -> aborted + session_conflict, ZERO RPCs
+                details.clear()
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "hi", orig, seq_id=5, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=lambda _w: False,
+                        on_detail=details.append,
+                    ),
+                    ("aborted", False),
+                )
+                self.assertEqual(details, ["session_conflict"])
+                self.assertEqual(rpcs, [])
+
+                # 4) Verifier exceeds ver_dl (1.0s) within eff_dl (8.0s) -> retry_later + transient_busy, ZERO RPCs
+                clk = [500.0]
+
+                def _slow_ver(_w: ForegroundWindow, *, deadline: float | None = None) -> bool:
+                    del deadline
+                    clk[0] += 1.2
+                    return False
+
+                setattr(_slow_ver, "_accepts_deadline", True)
+                details.clear()
+                with (
+                    mock.patch("agent_voice_input.platform_macos.time.monotonic", side_effect=lambda: clk[0]),
+                    mock.patch("agent_voice_input.platform_common.time.monotonic", side_effect=lambda: clk[0]),
+                ):
+                    self.assertEqual(
+                        plat.deferred_paste_deliver(
+                            "hi", orig, seq_id=6, expected_fallback_id=789, shim_instance_id=7,
+                            desktop_session_anchor=anchor, same_window_verifier=_slow_ver,
+                            on_detail=details.append,
+                        ),
+                        ("retry_later", False),
+                    )
+                self.assertEqual(details, ["transient_busy"])
+                self.assertEqual(rpcs, [])
+
+                # 5) Success path: exact v6 payload, pinned target_writer, 2.5s restore busy update
+                sent_kw: list[dict[str, Any]] = []
+
+                def _ok_rpc(req: dict[str, Any], **kw: Any) -> dict[str, Any]:
+                    rpcs.append(dict(req))
+                    sent_kw.append(dict(kw))
+                    return {"ok": True, "posted": True, "clipboard": True, "reason": "ok"}
+
+                plat._shim_rpc = _ok_rpc  # type: ignore[method-assign]
+                plat._last_clipboard_paste_mono = 0.0
+                plat.async_clipboard_restore_sec = 0.0
+                ok_res = plat.deferred_paste_deliver(
+                    "hello grok",
+                    orig,
+                    seq_id=7,
+                    expected_fallback_id=789,
+                    shim_instance_id=7,
+                    expected_key_down_count=100,
+                    expected_paste_shortcut_seq=3,
+                    expected_mouse_down_count=42,
+                    desktop_session_anchor=anchor,
+                    same_window_verifier=lambda _w: True,
+                )
+                self.assertEqual(ok_res, ("pasted", True))
+                self.assertGreater(plat._last_clipboard_paste_mono, 0.0)
+                self.assertEqual(plat.async_clipboard_restore_sec, MACOS_CLIP_RESTORE_DELAY_SEC)
+                self.assertEqual(len(rpcs), 1)
+                req0 = rpcs[0]
+                self.assertEqual(req0["cmd"], "paste_cmd_v")
+                self.assertEqual(req0["text"], "hello grok")
+                self.assertEqual(req0["expect_bundle_id"], "com.anysphere.sand")
+                self.assertEqual(req0["expect_process"], "Grok Bot")
+                self.assertEqual(req0["expect_pid"], 47344)
+                self.assertEqual(req0["expect_hwnd"], 200874)
+                self.assertTrue(req0["no_fallback_write"])
+                self.assertTrue(req0["require_restorable_snapshot"])
+                self.assertEqual(req0["clear_after_paste_if_fallback_id"], 789)
+                self.assertEqual(req0["expected_key_down_count"], 100)
+                self.assertEqual(req0["expected_paste_shortcut_seq"], 3)
+                self.assertEqual(req0["expected_mouse_down_count"], 42)
+                self.assertLessEqual(req0["deadline_ms"], 2800)
+                self.assertGreaterEqual(req0["deadline_ms"], 300)
+                self.assertNotIn("expect_title", req0)
+                self.assertNotIn("expect_session_token", req0)
+                self.assertNotIn("force_clipboard_only", req0)
+                self.assertIs(sent_kw[0]["target_writer"], fake_writer)
+                self.assertFalse(sent_kw[0]["allow_retry"])
+                self.assertTrue(sent_kw[0]["raise_not_sent"])
+
+                # 6) paste_shortcut_activity with matching vs non-matching consumed_fallback_ids
+                seen_consumed: list[tuple[int, ...]] = []
+                details.clear()
+                plat._shim_rpc = lambda _req, **_kw: {  # type: ignore[method-assign]
+                    "ok": True, "posted": False, "clipboard": False,
+                    "reason": "paste_shortcut_activity", "consumed_fallback_ids": [789],
+                }
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "x", orig, seq_id=8, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                        on_consumed_fallback_ids=seen_consumed.append, on_detail=details.append,
+                    ),
+                    ("aborted", False),
+                )
+                self.assertEqual(seen_consumed, [(789,)])
+                self.assertEqual(details, ["consumed_fallback"])
+
+                details.clear()
+                plat._shim_rpc = lambda _req, **_kw: {  # type: ignore[method-assign]
+                    "ok": True, "posted": False, "clipboard": False,
+                    "reason": "paste_shortcut_activity", "consumed_fallback_ids": [999],
+                }
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "x", orig, seq_id=9, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                        on_detail=details.append,
+                    ),
+                    ("retry_later", False),
+                )
+                self.assertEqual(details, ["paste_shortcut_activity"])
+
+                # 7) unrestorable_snapshot -> retry_backoff
+                details.clear()
+                plat._shim_rpc = lambda _req, **_kw: {  # type: ignore[method-assign]
+                    "ok": True, "posted": False, "clipboard": False, "reason": "unrestorable_snapshot",
+                }
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "x", orig, seq_id=10, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                        on_detail=details.append,
+                    ),
+                    ("retry_backoff", False),
+                )
+                self.assertEqual(details, ["unrestorable_snapshot"])
+
+                # 8) All transient retry_later reasons
+                for retry_r in (
+                    "focus_changed", "input_held", "key_held", "key_activity",
+                    "mouse_activity", "clipboard_changed", "restore_pending", "paste_deadline_exceeded",
+                ):
+                    details.clear()
+                    plat._shim_rpc = lambda _req, _r=retry_r, **_kw: {  # type: ignore[method-assign]
+                        "ok": True, "posted": False, "clipboard": False, "reason": _r,
+                    }
+                    self.assertEqual(
+                        plat.deferred_paste_deliver(
+                            "x", orig, seq_id=11, expected_fallback_id=789, shim_instance_id=7,
+                            desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                            on_detail=details.append,
+                        ),
+                        ("retry_later", False),
+                        msg=retry_r,
+                    )
+                    self.assertEqual(details, [retry_r])
+
+                # 9) All permanent abort reasons
+                for abort_r in (
+                    "multi_instance", "accessibility_denied", "key_count_unavailable",
+                    "cgevent_failed", "clipboard_failed",
+                ):
+                    details.clear()
+                    plat._shim_rpc = lambda _req, _r=abort_r, **_kw: {  # type: ignore[method-assign]
+                        "ok": True, "posted": False, "clipboard": False, "reason": _r,
+                    }
+                    self.assertEqual(
+                        plat.deferred_paste_deliver(
+                            "x", orig, seq_id=12, expected_fallback_id=789, shim_instance_id=7,
+                            desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                            on_detail=details.append,
+                        ),
+                        ("aborted", False),
+                        msg=abort_r,
+                    )
+                    self.assertEqual(details, [abort_r])
+
+                # 10) RPC not_sent vs post-send timeout / partial / None / BrokenPipeError / OperationCancelled
+                from agent_voice_input.platform_common import _ShimWriteTimeout
+
+                details.clear()
+                plat._shim_rpc = mock.Mock(side_effect=_ShimWriteTimeout("ns", write_status="not_sent"))  # type: ignore[method-assign]
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "x", orig, seq_id=13, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                        on_detail=details.append,
+                    ),
+                    ("retry_later", False),
+                )
+                self.assertEqual(details, ["rpc_not_sent"])
+
+                for exc_or_none, exp_detail in (
+                    (_ShimWriteTimeout("pt", write_status="partial"), "rpc_partial_timeout"),
+                    (None, "rpc_partial_timeout"),
+                    (RuntimeError("eof"), "rpc_failed"),
+                ):
+                    details.clear()
+                    plat._last_clipboard_paste_mono = 0.0
+                    plat.async_clipboard_restore_sec = 0.0
+                    if exc_or_none is None:
+                        plat._shim_rpc = lambda _req, **_kw: None  # type: ignore[method-assign]
+                    else:
+                        plat._shim_rpc = mock.Mock(side_effect=exc_or_none)  # type: ignore[method-assign]
+                    self.assertEqual(
+                        plat.deferred_paste_deliver(
+                            "x", orig, seq_id=14, expected_fallback_id=789, shim_instance_id=7,
+                            desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                            on_detail=details.append,
+                        ),
+                        ("aborted", True),
+                    )
+                    self.assertEqual(details, [exp_detail])
+                    self.assertGreater(plat._last_clipboard_paste_mono, 0.0)
+                    self.assertEqual(plat.async_clipboard_restore_sec, MACOS_CLIP_RESTORE_DELAY_SEC)
+
+                details.clear()
+                plat._shim_rpc = mock.Mock(side_effect=BrokenPipeError("dead"))  # type: ignore[method-assign]
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "x", orig, seq_id=15, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                        on_detail=details.append,
+                    ),
+                    ("aborted", False),
+                )
+                self.assertEqual(details, ["rpc_failed"])
+            finally:
+                plat.close()
 
 
 if __name__ == "__main__":

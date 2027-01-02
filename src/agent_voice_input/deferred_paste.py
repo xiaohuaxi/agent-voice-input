@@ -15,7 +15,7 @@ from ._remote_probe import (
     session_tokens_match,
 )
 from .app_scope import (
-    GHOSTTY_BUNDLE_ID, MACOS_TERMINAL_BUNDLE_IDS, MACOS_TERMINALS,
+    GHOSTTY_BUNDLE_ID, GROKBOT_BUNDLE_ID, MACOS_TERMINAL_BUNDLE_IDS, MACOS_TERMINALS,
     is_dedicated_ssh_client_window, is_windows_terminal_process, normalize_app_token,
 )
 from .cancel import CancelToken
@@ -24,6 +24,7 @@ from .remote_foreground import is_explicit_windows_shell_title, parse_window_hos
 from .session_model import TitleHint, extract_effective_title_cli, parse_window_title_hint
 
 TargetKey = tuple[Any, ...]
+DesktopSessionAnchor = tuple[str, str, str]
 # Deliberate exception: normalize full & truncated UUIDs to an immutable 20-char slot anchor
 # (matching the parser's minimum accepted truncated length `8-4-4-` + 1 hex). Under a single-user
 # desktop boundary, >=20-char UUID prefix collisions within the same window/pane are out of contract
@@ -43,9 +44,11 @@ ALLOWED_DEFERRED_PASTE_DETAILS: frozenset[str] = frozenset({
     "multi_instance",
     "not_frontmost",
     "input_held",
+    "key_held",
     "key_activity",
+    "mouse_activity",
     "session_conflict",
-    # macOS tmux & osascript/JXA
+    # macOS tmux, osascript/JXA & desktop clipboard paste_cmd_v
     "tmux_missing",
     "fg_probe_failed",
     "target_ambiguous",
@@ -55,6 +58,10 @@ ALLOWED_DEFERRED_PASTE_DETAILS: frozenset[str] = frozenset({
     "osascript_failed",
     "permission_denied",
     "osascript_unexpected",
+    "restore_pending",
+    "accessibility_denied",
+    "cgevent_failed",
+    "clipboard_failed",
     # Windows / WSL2 shim
     "shim_unavailable",
     "rpc_not_sent",
@@ -71,6 +78,30 @@ ALLOWED_DEFERRED_PASTE_DETAILS: frozenset[str] = frozenset({
     "clipboard_changed",
     "shim_rejected",
 })
+
+
+def _normalize_desktop_session_anchor(raw: Any) -> DesktopSessionAnchor | None:
+    if not isinstance(raw, tuple) or len(raw) != 3:
+        return None
+    kind, acct_scope, agent_id = raw
+    if kind != "grokbot" or not isinstance(acct_scope, str) or not isinstance(agent_id, str):
+        return None
+    clean_acct = acct_scope.strip().lower()
+    clean_aid = agent_id.strip().lower()
+    if not clean_acct or not clean_aid:
+        return None
+    return ("grokbot", clean_acct, clean_aid)
+
+
+def extract_desktop_session_anchor(verifier: Any) -> DesktopSessionAnchor | None:
+    """Extract validated ``('grokbot', acct_scope, agent_id)`` metadata attached to a desktop verifier."""
+    if verifier is None:
+        return None
+    return _normalize_desktop_session_anchor(getattr(verifier, "_deferred_session_anchor", None))
+
+
+def _is_clipboard_channel(channel: str) -> bool:
+    return channel in ("win_clipboard", "macos_clipboard")
 
 
 def _sanitize_detail_code(raw: Any) -> str:
@@ -125,7 +156,10 @@ def _guard_tokens_and_cli_compatible(
 def _is_tokenized_target_key(key: TargetKey) -> bool:
     if not key or not isinstance(key[-1], tuple) or len(key[-1]) != 3:
         return False
-    return key[0] != "win_term" or (len(key) == 6 and key[4] == "tok")
+    kind = key[0]
+    if kind == "win_term":
+        return len(key) == 6 and key[4] == "tok"
+    return kind in ("macos_tmux", "macos_ghostty")
 
 
 def _slot_live_items_compatible(
@@ -160,7 +194,11 @@ def _windows_slot_anchor(anchor: tuple[str, Any] | None) -> tuple[str, Any] | No
 
 
 def _deferred_target_label(origin_win: ForegroundWindow, channel: str = "") -> str:
-    return "win_term" if channel == "win_clipboard" else ("tmux" if (origin_win.tmux_pane or "").strip() else "Ghostty")
+    if channel == "win_clipboard":
+        return "win_term"
+    if channel == "macos_clipboard":
+        return "GrokBot"
+    return "tmux" if (origin_win.tmux_pane or "").strip() else "Ghostty"
 
 
 def _normalize_external_reason(reason: str, default: str) -> str:
@@ -239,13 +277,34 @@ def _canonical_socket_path(sock: str) -> str:
     return "" if not clean else (os.path.realpath(clean) if os.path.exists(clean) else os.path.normpath(clean))
 
 
-def macos_deferred_target_key(origin_win: ForegroundWindow) -> TargetKey | None:
-    """Return immutable TargetKey for eligible macOS single-instance Ghostty / tmux origins."""
-    if (origin_win.origin_drifted or origin_win.tty_ambiguous or origin_win.ghostty_window_fallback
-            or origin_win.hwnd <= 0 or is_deferred_target_multi_instance(origin_win)):
+def macos_deferred_target_key(
+    origin_win: ForegroundWindow,
+    *,
+    desktop_session_anchor: DesktopSessionAnchor | None = None,
+) -> TargetKey | None:
+    """Return immutable TargetKey for eligible macOS single-instance Ghostty / tmux / Grok Bot origins."""
+    if origin_win.origin_drifted or origin_win.hwnd <= 0 or is_deferred_target_multi_instance(origin_win):
         return None
-    bid, proc = (origin_win.bundle_id or "").strip().lower(), (origin_win.process or "").strip().lower().removesuffix(".app")
-    if not bid or (bid not in MACOS_TERMINAL_BUNDLE_IDS and proc not in MACOS_TERMINALS):
+    bid = (origin_win.bundle_id or "").strip().lower()
+    proc = (origin_win.process or "").strip().lower().removesuffix(".app")
+    if not bid:
+        return None
+    if bid == GROKBOT_BUNDLE_ID:
+        norm_anchor = _normalize_desktop_session_anchor(desktop_session_anchor)
+        if norm_anchor is None or origin_win.pid <= 0 or origin_win.app_instances != 1:
+            return None
+        _, acct_scope, agent_id = norm_anchor
+        return (
+            "macos_desktop_clip",
+            GROKBOT_BUNDLE_ID,
+            int(origin_win.hwnd),
+            int(origin_win.pid),
+            acct_scope,
+            agent_id,
+        )
+    if origin_win.tty_ambiguous or origin_win.ghostty_window_fallback:
+        return None
+    if bid not in MACOS_TERMINAL_BUNDLE_IDS and proc not in MACOS_TERMINALS:
         return None
     pane, sock, anchor = (origin_win.tmux_pane or "").strip(), (origin_win.tmux_socket or "").strip(), _macos_session_anchor(origin_win)
     if pane:
@@ -265,14 +324,28 @@ def windows_deferred_target_key(origin_win: ForegroundWindow) -> TargetKey | Non
     return None if anchor is None else ("win_term", int(origin_win.pid), int(origin_win.hwnd), proc, anchor[0], anchor[1])
 
 
-def build_deferred_target_key(origin_win: ForegroundWindow, *, platform_kind: str) -> TargetKey | None:
+def build_deferred_target_key(
+    origin_win: ForegroundWindow,
+    *,
+    platform_kind: str,
+    desktop_session_anchor: DesktopSessionAnchor | None = None,
+) -> TargetKey | None:
     kind = (platform_kind or "").strip().lower()
-    return macos_deferred_target_key(origin_win) if kind == "macos" else (windows_deferred_target_key(origin_win) if kind in ("windows", "wsl") else None)
+    if kind == "macos":
+        return macos_deferred_target_key(origin_win, desktop_session_anchor=desktop_session_anchor)
+    return windows_deferred_target_key(origin_win) if kind in ("windows", "wsl") else None
 
 
-def is_deferred_paste_eligible(origin_win: ForegroundWindow, *, platform_kind: str) -> bool:
+def is_deferred_paste_eligible(
+    origin_win: ForegroundWindow,
+    *,
+    platform_kind: str,
+    desktop_session_anchor: DesktopSessionAnchor | None = None,
+) -> bool:
     """Return True iff ``origin_win`` is eligible for in-memory pending delivery on ``platform_kind``."""
-    return build_deferred_target_key(origin_win, platform_kind=platform_kind) is not None
+    return build_deferred_target_key(
+        origin_win, platform_kind=platform_kind, desktop_session_anchor=desktop_session_anchor
+    ) is not None
 
 
 def _windows_exact_head_match(
@@ -331,6 +404,8 @@ class _PendingItem:
     seq_id: int; origin_win: ForegroundWindow; text: str; fallback_id: int; shim_instance_id: int
     mono_deadline: float; wall_deadline: float; armed_mono: float
     origin_key: TargetKey | None = None
+    desktop_session_anchor: DesktopSessionAnchor | None = None
+    same_window_verifier: Callable[..., bool] | None = None
 
 
 @dataclass(slots=True)
@@ -376,6 +451,7 @@ class PendingDeliveryMailbox:
         self._input_release_max_sec, self._settle_sec = max(0.0, float(input_release_max_sec)), max(0.0, float(settle_sec))
         self._send_input_backoff_sec = max(0.0, float(send_input_backoff_sec))
         default_budget = self.WIN_DELIVER_BUDGET_SEC if self._platform_kind in ("windows", "wsl") else self.DELIVER_BUDGET_SEC
+        self._deliver_budget_override = deliver_budget_sec
         self._deliver_budget_sec = max(0.2, float(default_budget if deliver_budget_sec is None else deliver_budget_sec))
         # Leaf lock (strictly below _deliver_lock / _hud_lock / _lock): never hold across RPC/I/O/callbacks.
         self._dp_lock = threading.Lock()
@@ -405,8 +481,17 @@ class PendingDeliveryMailbox:
         else:
             self.emit_disarmed_logs(pairs)
 
-    def resolve_target_key(self, origin_win: ForegroundWindow) -> TargetKey | None:
-        return build_deferred_target_key(origin_win, platform_kind=self._platform_kind)
+    def resolve_target_key(
+        self,
+        origin_win: ForegroundWindow,
+        *,
+        desktop_session_anchor: DesktopSessionAnchor | None = None,
+    ) -> TargetKey | None:
+        return build_deferred_target_key(
+            origin_win,
+            platform_kind=self._platform_kind,
+            desktop_session_anchor=desktop_session_anchor,
+        )
 
     @staticmethod
     def _build_probe_kwargs(*, bundles: Iterable[str] = (), title_hwnds: Iterable[int] = (), win_hwnds: Iterable[int] = ()) -> dict[str, Any]:
@@ -433,7 +518,11 @@ class PendingDeliveryMailbox:
         if not slot.items or slot.items[0] is self._inflight_item or self._slots.get(old_key) is not slot:
             return old_key
         head = slot.items[0]
-        new_key = head.origin_key if head.origin_key is not None else self.resolve_target_key(head.origin_win)
+        new_key = (
+            head.origin_key
+            if head.origin_key is not None
+            else self.resolve_target_key(head.origin_win, desktop_session_anchor=head.desktop_session_anchor)
+        )
         if new_key is None or new_key == old_key or new_key in self._slots:
             return old_key
         rebuilt: OrderedDict[TargetKey, _TargetSlot] = OrderedDict()
@@ -654,11 +743,23 @@ class PendingDeliveryMailbox:
         except Exception: return None
 
     def _classify_macos_window_state(
-        self, origin_win: ForegroundWindow, shim_id: int, *, fallback_id: int = 0, wrong_target_count: int | None = None
+        self,
+        origin_win: ForegroundWindow,
+        shim_id: int,
+        *,
+        fallback_id: int = 0,
+        wrong_target_count: int | None = None,
+        allow_same_window_away: bool = True,
     ) -> tuple[str, str, str, str]:
         """Probe macOS foreground and return ``(mode, away_title, parked_reason, fatal_reason)``."""
         orig_bundle = origin_win.bundle_id.strip().lower()
-        probe = self._safe_probe(shim_id, **self._build_probe_kwargs(bundles=(orig_bundle,), title_hwnds=(origin_win.hwnd,)))
+        probe = self._safe_probe(
+            shim_id,
+            **self._build_probe_kwargs(
+                bundles=(orig_bundle,),
+                title_hwnds=(origin_win.hwnd,) if allow_same_window_away else (),
+            ),
+        )
         if probe is not None and probe.consumed_fallback_ids:
             self.note_consumed_fallback_ids(probe.consumed_fallback_ids, shim_instance_id=shim_id)
             if fallback_id > 0 and fallback_id in probe.consumed_fallback_ids:
@@ -671,6 +772,14 @@ class PendingDeliveryMailbox:
             return "", "", "", "key_count_unavailable"
         if is_deferred_target_multi_instance(origin_win, current_bundle_id=probe.bundle_id, current_app_instances=probe.app_instances):
             return "", "", "", "multi_instance"
+        if not allow_same_window_away:
+            if (
+                probe.bundle_id.lower() != orig_bundle
+                or probe.hwnd != origin_win.hwnd
+                or (origin_win.pid > 0 and probe.app_pid != origin_win.pid)
+            ):
+                return "away", "", "", ""
+            return "", "", "", "same_window"
         if probe.bundle_id.lower() != orig_bundle or probe.hwnd != origin_win.hwnd:
             return "away", "", "", ""
         orig_ax, cur_t = normalize_terminal_title_for_drift(origin_win.raw_ax_title or ""), normalize_terminal_title_for_drift(probe.title or "")
@@ -695,6 +804,8 @@ class PendingDeliveryMailbox:
         fallback_id: int | None, shim_instance_id: int | None, timeout_sec: int,
         origin_shim_instance_id: int = 0,
         force_same_slot: bool = False, consumed_fallback_ids: Iterable[int] = (),
+        desktop_session_anchor: DesktopSessionAnchor | None = None,
+        same_window_verifier: Callable[..., bool] | None = None,
     ) -> bool:
         """Enqueue a pending dictation item into its per-target FIFO slot."""
         fb_id = int(fallback_id) if (isinstance(fallback_id, int) and not isinstance(fallback_id, bool) and fallback_id > 0) else 0
@@ -714,83 +825,137 @@ class PendingDeliveryMailbox:
                 f"origin_shim={origin_sid}, outcome_shim={sid})"
             )
             return False
-        if timeout_sec <= 0 or not text or sid <= 0 or seq_id <= 0 or (key := self.resolve_target_key(origin_win)) is None:
+        if timeout_sec <= 0 or not text or sid <= 0 or seq_id <= 0:
+            return False
+        norm_desktop_anchor = _normalize_desktop_session_anchor(desktop_session_anchor)
+        key = self.resolve_target_key(origin_win, desktop_session_anchor=norm_desktop_anchor)
+        if key is None or (key[0] == "macos_desktop_clip" and (not callable(same_window_verifier) or fb_id <= 0)):
+            self._log(f"deferred_paste skipped (seq={seq_id}, reason=ineligible_target)")
             return False
         with self._dp_lock:
             if self._closed or seq_id <= self._invalid_through_seq:
                 return False
-        channel, mode, away_title = ("win_clipboard" if key[0] == "win_term" else "macos_direct"), "away", ""
+        channel = (
+            "win_clipboard"
+            if key[0] == "win_term"
+            else ("macos_clipboard" if key[0] == "macos_desktop_clip" else "macos_direct")
+        )
+        mode, away_title = "away", ""
+        verified_away = False
         if channel == "macos_direct" and not force_same_slot:
             mode, away_title, _, fatal = self._classify_macos_window_state(origin_win, sid, fallback_id=fb_id)
             if fatal:
                 return False
+            verified_away = True
+        elif channel == "macos_clipboard":
+            need_away_probe = True
+            if force_same_slot:
+                with self._dp_lock:
+                    if self._closed or seq_id <= self._invalid_through_seq:
+                        return False
+                    slot_chk = self._slots.get(key)
+                    if slot_chk is not None and any(
+                        (it is not self._inflight_item or not self._inflight_cancelled)
+                        and not self._is_expired(it)
+                        and it.shim_instance_id == sid
+                        for it in slot_chk.items
+                    ):
+                        need_away_probe = False
+            if need_away_probe:
+                mode, away_title, _, fatal = self._classify_macos_window_state(
+                    origin_win, sid, fallback_id=fb_id, allow_same_window_away=False
+                )
+                if fatal:
+                    self._log(f"deferred_paste skipped (seq={seq_id}, reason={fatal})")
+                    return False
+                verified_away = True
 
-        now_mono = self._clock_fn()
-        item = _PendingItem(
-            seq_id, origin_win, text, fb_id, sid,
-            now_mono + float(timeout_sec), self._wall_clock_fn() + float(timeout_sec), now_mono,
-            origin_key=key,
-        )
-        evicted_logs: list[tuple[int, str]] = []
-        thread_to_start: threading.Thread | None = None
-        prev_slot_state: tuple[str, str] | None = None
-        prev_wake_immediate = False
-        skip_conflict = False
-        with self._dp_lock:
-            if self._closed or seq_id <= self._invalid_through_seq:
-                return False
-            evicted_logs.extend(self._prune_expired_locked())
-            evicted_logs.extend(self._filter_items_locked(lambda it: it.shim_instance_id != sid, "shim_restarted")[0])
-            exact_key = key
-            compat_key = self._find_compatible_slot_key_locked(exact_key, origin_win=origin_win)
-            if compat_key is not None:
-                key = compat_key
-            elif exact_key in self._slots and self._live_items_locked(self._slots[exact_key]):
-                skip_conflict = True
-            if not skip_conflict:
-                if key in self._slots:
-                    slot = self._slots[key]
-                    prev_slot_state = (slot.mode, slot.away_title)
-                    self._slots.move_to_end(key)
-                    head_evicted = False
-                    while len(slot.items) >= self.MAX_ITEMS_PER_TARGET:
-                        di = 1 if (slot.items[0] is self._inflight_item and len(slot.items) > 1) else 0
-                        if slot.items[di] is self._inflight_item:
-                            break
-                        evicted_logs.append((slot.items[di].seq_id, "evicted"))
-                        del slot.items[di]
-                        if di == 0:
-                            head_evicted = True
-                    if not force_same_slot and channel == "macos_direct":
-                        slot.mode, slot.away_title = mode, away_title
-                    slot.items.append(item)
-                    if head_evicted:
-                        key = self._rekey_slot_to_head_locked(slot)
+        item_desktop_anchor = norm_desktop_anchor if channel == "macos_clipboard" else None
+        item_verifier = same_window_verifier if channel == "macos_clipboard" else None
+        while True:
+            now_mono = self._clock_fn()
+            item = _PendingItem(
+                seq_id, origin_win, text, fb_id, sid,
+                now_mono + float(timeout_sec), self._wall_clock_fn() + float(timeout_sec), now_mono,
+                origin_key=key,
+                desktop_session_anchor=item_desktop_anchor,
+                same_window_verifier=item_verifier,
+            )
+            evicted_logs: list[tuple[int, str]] = []
+            thread_to_start: threading.Thread | None = None
+            prev_slot_state: tuple[str, str] | None = None
+            prev_wake_immediate = False
+            skip_conflict = False
+            need_reprobe_away = False
+            with self._dp_lock:
+                if self._closed or seq_id <= self._invalid_through_seq:
+                    return False
+                evicted_logs.extend(self._prune_expired_locked())
+                evicted_logs.extend(self._filter_items_locked(lambda it: it.shim_instance_id != sid, "shim_restarted")[0])
+                exact_key = key
+                compat_key = self._find_compatible_slot_key_locked(exact_key, origin_win=origin_win)
+                if channel == "macos_clipboard" and force_same_slot and not verified_away and compat_key is None:
+                    need_reprobe_away = True
                 else:
-                    while len(self._slots) >= self.MAX_TARGETS and (lru_k := next((k for k in self._slots if k != self._inflight_key), None)) is not None:
-                        evicted_logs.extend((it.seq_id, "evicted") for it in self._slots.pop(lru_k).items)
-                    slot = self._slots[key] = _TargetSlot(key, channel, mode=mode, away_title=away_title)
-                    slot.items.append(item)
-                while sum(len(s.items) for s in self._slots.values()) > self.MAX_TOTAL_ITEMS:
-                    victim = min(((c.armed_mono, c.seq_id, k, i) for k, s in self._slots.items() for i, c in enumerate(s.items) if c is not item and c is not self._inflight_item), key=lambda x: (x[0], x[1]), default=None)
-                    if victim is None:
-                        break
-                    _, _, vk, vi = victim
-                    v_slot = self._slots[vk]
-                    evicted_logs.append((v_slot.items[vi].seq_id, "evicted"))
-                    del v_slot.items[vi]
-                    if not v_slot.items:
-                        del self._slots[vk]
-                    elif vi == 0:
-                        new_vk = self._rekey_slot_to_head_locked(v_slot)
-                        if vk == key:
-                            key = new_vk
-                prev_wake_immediate = self._wake_immediate
-                self._wake_immediate = self._wake_immediate or force_same_slot
-                if self._thread is None:
-                    thread_to_start = threading.Thread(target=self._worker_loop, name="avi-deferred-paste", daemon=True)
-                    self._thread = thread_to_start
-                self._dp_cv.notify_all()
+                    if compat_key is not None:
+                        key = compat_key
+                    elif exact_key in self._slots and self._live_items_locked(self._slots[exact_key]):
+                        skip_conflict = True
+                    if not skip_conflict:
+                        if key in self._slots:
+                            slot = self._slots[key]
+                            prev_slot_state = (slot.mode, slot.away_title)
+                            self._slots.move_to_end(key)
+                            head_evicted = False
+                            while len(slot.items) >= self.MAX_ITEMS_PER_TARGET:
+                                di = 1 if (slot.items[0] is self._inflight_item and len(slot.items) > 1) else 0
+                                if slot.items[di] is self._inflight_item:
+                                    break
+                                evicted_logs.append((slot.items[di].seq_id, "evicted"))
+                                del slot.items[di]
+                                if di == 0:
+                                    head_evicted = True
+                            if not force_same_slot and channel == "macos_direct":
+                                slot.mode, slot.away_title = mode, away_title
+                            slot.items.append(item)
+                            if head_evicted:
+                                key = self._rekey_slot_to_head_locked(slot)
+                        else:
+                            while len(self._slots) >= self.MAX_TARGETS and (lru_k := next((k for k in self._slots if k != self._inflight_key), None)) is not None:
+                                evicted_logs.extend((it.seq_id, "evicted") for it in self._slots.pop(lru_k).items)
+                            slot = self._slots[key] = _TargetSlot(key, channel, mode=mode, away_title=away_title)
+                            slot.items.append(item)
+                        while sum(len(s.items) for s in self._slots.values()) > self.MAX_TOTAL_ITEMS:
+                            victim = min(((c.armed_mono, c.seq_id, k, i) for k, s in self._slots.items() for i, c in enumerate(s.items) if c is not item and c is not self._inflight_item), key=lambda x: (x[0], x[1]), default=None)
+                            if victim is None:
+                                break
+                            _, _, vk, vi = victim
+                            v_slot = self._slots[vk]
+                            evicted_logs.append((v_slot.items[vi].seq_id, "evicted"))
+                            del v_slot.items[vi]
+                            if not v_slot.items:
+                                del self._slots[vk]
+                            elif vi == 0:
+                                new_vk = self._rekey_slot_to_head_locked(v_slot)
+                                if vk == key:
+                                    key = new_vk
+                        prev_wake_immediate = self._wake_immediate
+                        self._wake_immediate = self._wake_immediate or (force_same_slot and not verified_away)
+                        if self._thread is None:
+                            thread_to_start = threading.Thread(target=self._worker_loop, name="avi-deferred-paste", daemon=True)
+                            self._thread = thread_to_start
+                        self._dp_cv.notify_all()
+            if need_reprobe_away:
+                self.emit_disarmed_logs(evicted_logs)
+                mode, away_title, _, fatal = self._classify_macos_window_state(
+                    origin_win, sid, fallback_id=fb_id, allow_same_window_away=False
+                )
+                if fatal:
+                    self._log(f"deferred_paste skipped (seq={seq_id}, reason={fatal})")
+                    return False
+                verified_away = True
+                continue
+            break
         if skip_conflict:
             self.emit_disarmed_logs(evicted_logs)
             self._log(f"deferred_paste skipped (seq={seq_id}, reason=slot_key_conflict)")
@@ -865,6 +1030,8 @@ class PendingDeliveryMailbox:
     def _probe_kwargs_for_slot(self, key: TargetKey, slot_mode: str, slot_away_title: str, origin_win: ForegroundWindow) -> dict[str, Any]:
         if key[0] == "win_term":
             return self._build_probe_kwargs(win_hwnds=(origin_win.hwnd,))
+        if key[0] == "macos_desktop_clip":
+            return self._build_probe_kwargs(bundles=(origin_win.bundle_id.strip().lower(),))
         want_t = (origin_win.hwnd,) if (slot_mode == "same_window_away" and slot_away_title) else ()
         return self._build_probe_kwargs(bundles=(origin_win.bundle_id.strip().lower(),), title_hwnds=want_t)
 
@@ -890,6 +1057,15 @@ class PendingDeliveryMailbox:
             return windows_probe_matches_target_key(probe, key, origin_wins=slot_wins), ""
         if is_deferred_target_multi_instance(item.origin_win, current_bundle_id=probe.bundle_id, current_app_instances=probe.app_instances):
             return False, "multi_instance"
+        if key[0] == "macos_desktop_clip":
+            if (
+                probe.bundle_id.lower() != item.origin_win.bundle_id.strip().lower()
+                or probe.hwnd != item.origin_win.hwnd
+                or (item.origin_win.pid > 0 and probe.app_pid != item.origin_win.pid)
+                or probe.app_instances != 1
+            ):
+                return False, ""
+            return True, ""
         if probe.bundle_id.lower() != item.origin_win.bundle_id.strip().lower() or probe.hwnd != item.origin_win.hwnd:
             return False, ""
         if slot_mode == "same_window_away" and slot_away_title and (normalize_terminal_title_for_drift(probe.title) in ("", slot_away_title)):
@@ -952,7 +1128,7 @@ class PendingDeliveryMailbox:
 
         if self._is_paused():
             return
-        if channel == "win_clipboard" and ((busy_rem := self._clipboard_busy_remaining()) > 0.0 or initial_probe.restore_pending):
+        if _is_clipboard_channel(channel) and ((busy_rem := self._clipboard_busy_remaining()) > 0.0 or initial_probe.restore_pending):
             if self._wait_interruptible_item(key, item, busy_rem if busy_rem > 0.0 else min(self._poll_interval_sec, 0.05)):
                 with self._dp_lock:
                     self._wake_immediate = True
@@ -975,6 +1151,7 @@ class PendingDeliveryMailbox:
         if (base_key := cur.key_down_count) is None or not cur.key_count_available:
             self._disarm_where(lambda it: it.shim_instance_id == item.shim_instance_id and any(it is p for p in cur_items), "key_count_unavailable")
             return
+        base_mouse = cur.mouse_down_count
         if not self._wait_interruptible_item(key, item, self._settle_sec) or self._is_paused():
             return
         post_items = self._snapshot_shim_items(item.shim_instance_id)
@@ -982,9 +1159,14 @@ class PendingDeliveryMailbox:
         if not self._check_probe_or_disarm(post, key, item, slot_mode, slot_away_title, post_items):
             return
         assert post is not None
-        if post.key_down_count != base_key or post.mouse_buttons_down or post.modifiers_down:
+        if (
+            post.key_down_count != base_key
+            or (base_mouse is not None and post.mouse_down_count != base_mouse)
+            or post.mouse_buttons_down
+            or post.modifiers_down
+        ):
             return
-        if (channel == "win_clipboard" and (post.restore_pending or self._clipboard_busy_remaining() > 0.0)) or not self._deliver_lock.acquire(blocking=False):
+        if (_is_clipboard_channel(channel) and (post.restore_pending or self._clipboard_busy_remaining() > 0.0)) or not self._deliver_lock.acquire(blocking=False):
             return
         if self._is_paused():
             self._deliver_lock.release()
@@ -993,6 +1175,7 @@ class PendingDeliveryMailbox:
         status, used_clipboard_paste, elapsed_ms, wrong_target_log, retry_log, emit_disarm_reason = "aborted", False, 0, "", "", ""
         deliver_detail = ""
         paused_pre_commit = False
+        extra_disarmed: list[tuple[int, str]] = []
         try:
             with self._dp_lock:
                 slot_now, rem_sec = self._slots.get(key), self._remaining_sec(item)
@@ -1018,6 +1201,19 @@ class PendingDeliveryMailbox:
                 if clean_code := _sanitize_detail_code(code):
                     deliver_detail = clean_code
 
+            eff_deliver_budget = (
+                self._deliver_budget_sec
+                if self._deliver_budget_override is not None
+                else (self.WIN_DELIVER_BUDGET_SEC if _is_clipboard_channel(channel) else self.DELIVER_BUDGET_SEC)
+            )
+            extra_deliver_kw: dict[str, Any] = {}
+            if base_mouse is not None:
+                extra_deliver_kw["expected_mouse_down_count"] = base_mouse
+            if item.desktop_session_anchor is not None:
+                extra_deliver_kw["desktop_session_anchor"] = item.desktop_session_anchor
+            if item.same_window_verifier is not None:
+                extra_deliver_kw["same_window_verifier"] = item.same_window_verifier
+
             try:
                 raw_res = self._deliver_fn(
                     item.text, item.origin_win, seq_id=item.seq_id, expected_fallback_id=item.fallback_id,
@@ -1025,7 +1221,8 @@ class PendingDeliveryMailbox:
                     expected_paste_shortcut_seq=post.paste_shortcut_seq, pre_commit_check=_pre_commit_ok,
                     on_consumed_fallback_ids=lambda ids: self.note_consumed_fallback_ids(ids, shim_instance_id=item.shim_instance_id),
                     on_detail=_note_detail,
-                    cancel_token=self._root_cancel_token, deadline=time.monotonic() + min(self._deliver_budget_sec, rem_sec),
+                    cancel_token=self._root_cancel_token, deadline=time.monotonic() + min(eff_deliver_budget, rem_sec),
+                    **extra_deliver_kw,
                 )
             except Exception:
                 raw_res = ("aborted", False)
@@ -1033,7 +1230,7 @@ class PendingDeliveryMailbox:
             if isinstance(raw_res, tuple) and len(raw_res) == 2:
                 raw_st, used_clipboard_paste = raw_res[0], bool(raw_res[1])
             else:
-                raw_st, used_clipboard_paste = raw_res, (channel == "win_clipboard" and (raw_res is True or raw_res == "pasted"))
+                raw_st, used_clipboard_paste = raw_res, (_is_clipboard_channel(channel) and (raw_res is True or raw_res == "pasted"))
             if raw_st is True or raw_st == "pasted":
                 status, elapsed_ms = "pasted", max(0, int(round((self._clock_fn() - item.armed_mono) * 1000.0)))
                 if self._on_pasted_locked is not None:
@@ -1091,9 +1288,22 @@ class PendingDeliveryMailbox:
                         )
                 elif status == "retry_backoff" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
                     slot_fin.backoff_until = self._clock_fn() + self._send_input_backoff_sec
-                    slot_fin.last_retry_key = None
+                    if deliver_detail and (retry_key := (item.seq_id, deliver_detail)) != slot_fin.last_retry_key:
+                        slot_fin.last_retry_key = retry_key
+                        retry_log = (
+                            f"deferred_paste deferred_retry (seq={item.seq_id}, "
+                            f"target={_deferred_target_label(item.origin_win, channel)}, detail={deliver_detail})"
+                        )
                 elif status not in ("retry_later", "retry_backoff") or inflight_cancelled or self._closed or self._is_expired(item):
                     self._pop_head_locked(key, item)
+                    if (
+                        not inflight_cancelled
+                        and not self._closed
+                        and deliver_detail in ("session_conflict", "multi_instance")
+                    ):
+                        extra_disarmed = self._filter_items_locked(
+                            lambda _it: True, deliver_detail, only_key=key
+                        )[0]
                     if (was_inflight or emit_disarm_reason) and not emit_disarm_reason:
                         emit_disarm_reason = inflight_reason or ("expired" if self._is_expired(item) else "aborted")
 
@@ -1104,6 +1314,8 @@ class PendingDeliveryMailbox:
         if emit_disarm_reason:
             detail_sfx = f", detail={deliver_detail}" if (emit_disarm_reason == "aborted" and deliver_detail) else ""
             self._log(f"deferred_paste disarmed (seq={item.seq_id}, reason={emit_disarm_reason}{detail_sfx})")
+        if extra_disarmed:
+            self.emit_disarmed_logs(extra_disarmed)
         if status == "pasted":
             self._log(f"deferred_paste delivered (seq={item.seq_id}, target={_deferred_target_label(item.origin_win, channel)}, elapsed_ms={elapsed_ms})")
             if self._on_pasted_after is not None:
@@ -1120,6 +1332,15 @@ class PendingDeliveryMailbox:
         """Pick at most one ready macOS slot matching ``probe`` (max 1 JXA/tmux resolution per tick)."""
         cur_bundle, ready, leave_keys = probe.bundle_id.lower(), [], []
         for k, head_item, mode, away_title in mac_slots:
+            if k[0] == "macos_desktop_clip":
+                if (
+                    cur_bundle == head_item.origin_win.bundle_id.strip().lower()
+                    and probe.hwnd == head_item.origin_win.hwnd
+                    and (head_item.origin_win.pid <= 0 or probe.app_pid == head_item.origin_win.pid)
+                    and probe.app_instances == 1
+                ):
+                    ready.append((k, head_item))
+                continue
             if cur_bundle != head_item.origin_win.bundle_id.strip().lower() or probe.hwnd != head_item.origin_win.hwnd:
                 if mode == "same_window_away":
                     leave_keys.append(k)
@@ -1132,6 +1353,8 @@ class PendingDeliveryMailbox:
                         s.mode, s.away_title = "away", ""
         if not ready:
             return None
+        if all(k[0] == "macos_desktop_clip" for k, _ in ready):
+            return ready[0][0]
         cur_raw_tok, cur_slot_cli, cur_eff_cli = _title_token_and_cli(probe.title or "")
         if cur_raw_tok:
             cur_slot_tok = _slot_token(cur_raw_tok)
@@ -1210,16 +1433,21 @@ class PendingDeliveryMailbox:
                         if s.channel == "win_clipboard":
                             win_slots_snap.append((k, live_wins, s.backoff_until))
                         else:
-                            mac_slots_snap.append((k, head, s.mode, s.away_title))
+                            mac_slots_snap.append((k, head, s.mode, s.away_title, s.backoff_until))
                             mac_slot_wins[k] = live_wins
-                            mac_hwnd_counts[head.origin_win.hwnd] = mac_hwnd_counts.get(head.origin_win.hwnd, 0) + 1
+                            if k[0] != "macos_desktop_clip":
+                                mac_hwnd_counts[head.origin_win.hwnd] = mac_hwnd_counts.get(head.origin_win.hwnd, 0) + 1
                     if shim_id > 0:
                         probe_items = tuple(
                             it for s in self._slots.values() for it in s.items if it.shim_instance_id == shim_id
                         )
                     probe_kw = self._build_probe_kwargs(
-                        bundles=dict.fromkeys(b for _, h, _, _ in mac_slots_snap if (b := h.origin_win.bundle_id.strip().lower())),
-                        title_hwnds=dict.fromkeys(h.origin_win.hwnd for _, h, m, aw in mac_slots_snap if h.origin_win.hwnd > 0 and ((m == "same_window_away" and aw) or mac_hwnd_counts.get(h.origin_win.hwnd, 0) > 1)),
+                        bundles=dict.fromkeys(b for _, h, _, _, _ in mac_slots_snap if (b := h.origin_win.bundle_id.strip().lower())),
+                        title_hwnds=dict.fromkeys(
+                            h.origin_win.hwnd
+                            for k, h, m, aw, _ in mac_slots_snap
+                            if k[0] != "macos_desktop_clip" and h.origin_win.hwnd > 0 and ((m == "same_window_away" and aw) or mac_hwnd_counts.get(h.origin_win.hwnd, 0) > 1)
+                        ),
                         win_hwnds=dict.fromkeys(w_wins[0].hwnd for _, w_wins, _ in win_slots_snap if w_wins[0].hwnd > 0),
                     )
             self.emit_disarmed_logs(expired_logs)
@@ -1232,7 +1460,7 @@ class PendingDeliveryMailbox:
                 continue
             if probe.consumed_fallback_ids:
                 self.note_consumed_fallback_ids(probe.consumed_fallback_ids, shim_instance_id=shim_id)
-            for k, head, _, _ in mac_slots_snap:
+            for k, head, _, _, _ in mac_slots_snap:
                 if is_deferred_target_multi_instance(head.origin_win, current_bundle_id=probe.bundle_id, current_app_instances=probe.app_instances):
                     self._disarm_where(lambda it: any(it is p for p in probe_items), "multi_instance", only_key=k)
             if self._is_paused():
@@ -1265,6 +1493,39 @@ class PendingDeliveryMailbox:
                             if (s := self._slots.get(ck)) is not None:
                                 s.backoff_until = 0.0
             if matched_key is None and mac_slots_snap:
-                matched_key = self._select_macos_slot_for_probe(probe, mac_slots_snap, slot_wins=mac_slot_wins)
+                now_mono = self._clock_fn()
+                clear_mac_backoff_keys: list[TargetKey] = []
+                eligible_mac_slots: list[tuple[TargetKey, _PendingItem, str, str]] = []
+                cur_bundle = probe.bundle_id.lower()
+                for mk, head, mode, away_title, backoff_until in mac_slots_snap:
+                    if mk[0] == "macos_desktop_clip":
+                        in_slot_win = (
+                            cur_bundle == head.origin_win.bundle_id.strip().lower()
+                            and probe.hwnd == head.origin_win.hwnd
+                            and (head.origin_win.pid <= 0 or probe.app_pid == head.origin_win.pid)
+                            and probe.app_instances == 1
+                        )
+                    else:
+                        in_slot_win = (
+                            cur_bundle == head.origin_win.bundle_id.strip().lower()
+                            and probe.hwnd == head.origin_win.hwnd
+                        )
+                    if backoff_until > 0.0:
+                        if not in_slot_win:
+                            clear_mac_backoff_keys.append(mk)
+                            eligible_mac_slots.append((mk, head, mode, away_title))
+                        elif now_mono >= backoff_until:
+                            eligible_mac_slots.append((mk, head, mode, away_title))
+                    else:
+                        eligible_mac_slots.append((mk, head, mode, away_title))
+                if clear_mac_backoff_keys:
+                    with self._dp_lock:
+                        for ck in clear_mac_backoff_keys:
+                            if (s := self._slots.get(ck)) is not None:
+                                s.backoff_until = 0.0
+                if eligible_mac_slots:
+                    matched_key = self._select_macos_slot_for_probe(
+                        probe, eligible_mac_slots, slot_wins=mac_slot_wins
+                    )
             if matched_key is not None:
                 self._attempt_deliver_slot(matched_key, probe, probe_items)
