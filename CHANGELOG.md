@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0] - 2027-01-02
+
 ### Added
 - **macOS Grok Bot (`com.anysphere.sand`) deferred auto-paste over guarded `macos_clipboard` channel & `mac_shim` v6 (`platform_common.py`, `daemon_pipeline.py`, `deferred_paste.py`, `daemon.py`, `hud.py`, `diagnose.py`, `platform_macos.py`, `mac_shim/{WindowProbe,ClipboardGuard,BridgeMain,SelfCheck}.swift`)**:
   - **Strict session-bound Grok Bot scope with zero new config keys**: Reused `[delivery].deferred_paste_timeout_sec` (default `0`) to add a guarded `macos_clipboard` (`Cmd+V`, `2.5s` restore window) deferred auto-paste channel strictly for single-instance macOS Grok Bot (`com.anysphere.sand`) origins with a concrete bound `(account_scope, agent_id)` anchor (flat 6-tuple `TargetKey`, strict `pid > 0` and `app_instances == 1`, rejecting `grokbot_guard_unselected`, Antigravity IDE, Claude/Codex Desktop, and general GUIs; does not enforce brittle Electron AX input-box role checks). Split direct-paste same-window `same_window_verifier` mismatches into `"session_conflict"` (keeping timeouts, probe exceptions, and window switches as `"focus_changed"`), added pure `mode="away"` + exact-slot `force_same_slot` fallbacks, and added O(1) `read_grokbot_selection()` verification under `_deliver_lock` (outside `_dp_lock`) with whole-slot `only_key=key` revocation on `session_conflict`.
