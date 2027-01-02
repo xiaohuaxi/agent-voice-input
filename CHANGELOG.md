@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.3] - 2027-01-02
+
+> Note: `0.36.1` and `0.36.2` were tagged only and not published to PyPI or GitHub Releases (`0.36.1` hit a 30s `pwsh` startup timeout in `tests/test_windows_m3_local_cli_refiners.py` on `ubuntu-latest` Python 3.13; `0.36.2` hit an `evict_connections() -> prepare_session()` lock race in `tests/test_agy_refiner.py` on `ubuntu-latest` Python 3.12 under coverage tracing); `0.36.3` carries forward all CLI explainability polish, lock-order/predicate/doc baseline cleanup, everyday journey offline tests from `0.36.1`, and the non-interactive `pwsh` test hardening from `0.36.2` alongside the deterministic eviction cleanup barrier fix below.
+
+### Fixed
+- **Deterministic eviction cleanup barrier in `agy` capability-switch prewarm tests (`tests/test_agy_refiner.py`)**:
+  - Added `self.assertTrue(ref._wait_bg_stop_threads(timeout_sec=5.0, join_all=True))` immediately after `ref.evict_connections()` in `test_agy_system_prompt_append_bidirectional_capability_switch_rebuilds_cold` and `test_agy_general_history_system_prompt_append_capability_switch_and_extra_instructions` so background `avi-agy-evict` cold cleanup releases `_worker_lock` before non-blocking `prepare_session()` runs under high-load coverage tracing (zero production code changes).
+
 ## [0.36.2] - 2027-01-02
 
-> Note: `0.36.1` was tagged only and not published to PyPI or GitHub Releases because the release workflow hit a 30s `pwsh` startup timeout in `tests/test_windows_m3_local_cli_refiners.py` on `ubuntu-latest` (Python 3.13); `0.36.2` carries forward all CLI explainability polish, lock-order/predicate/doc baseline cleanup, and everyday journey offline tests from `0.36.1` alongside the non-interactive `pwsh` test hardening below.
+> Note: Tagged only; not published to PyPI or GitHub Releases (superseded by `0.36.3` after `ubuntu-latest` Python 3.12 release CI hit an `evict_connections() -> prepare_session()` lock race in `tests/test_agy_refiner.py` under coverage tracing).
 
 ### Fixed
 - **Hardened non-interactive `pwsh` invocation in `install.ps1` contract test (`tests/test_windows_m3_local_cli_refiners.py`)**:
@@ -17,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.36.1] - 2027-01-02
 
-> Note: Tagged only; not published to PyPI or GitHub Releases (superseded by `0.36.2` after `ubuntu-latest` Python 3.13 release CI hit a 30s `pwsh` timeout in `tests/test_windows_m3_local_cli_refiners.py`).
+> Note: Tagged only; not published to PyPI or GitHub Releases (superseded by `0.36.3` after `0.36.1` hit a 30s `pwsh` timeout on `ubuntu-latest` Python 3.13 and `0.36.2` was also tagged only).
 
 ### Changed
 - **CLI explainability polish & non-UTF-8 stdout safety (`diagnose.py`, `cli_common.py`, `cli_doctor.py`)**:
