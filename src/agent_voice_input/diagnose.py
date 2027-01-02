@@ -209,114 +209,118 @@ _INLINE_HW_NON_REJECT_REASONS: frozenset[str] = frozenset({"folded_remove_add"})
 
 _INLINE_HOTWORD_REASON_GUIDANCE: dict[str, str] = {
     "protocol_literal_in_draft": (
-        "spoken draft contained literal protocol tag text; kept dictated text verbatim and skipped dictionary writes."
+        "口述初稿包含协议标签字面量，已跳过本次内联热词写入（不会将其当作热词指令执行）。"
     ),
     "forged_boundary_tag": (
-        "spoken draft contained a reserved boundary tag; skipped inline hotword writes for safety."
+        "口述初稿包含保留边界标签，已安全跳过本次内联热词写入。"
     ),
     "non_trailing_sentinel": (
-        "model placed the inline hotword block before the end of output; stripped safely without writing "
-        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+        "模型未将内联热词块置于输出末尾，已安全剥离并跳过本次写入"
+        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
     ),
     "multiple_sentinels": (
-        "model emitted multiple inline hotword blocks; stripped safely without writing "
-        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+        "模型输出了多个内联热词块，已安全剥离并跳过本次写入"
+        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
     ),
     "unclosed_sentinel": (
-        "model emitted an unclosed inline hotword tag; stripped safely without writing "
-        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+        "模型输出了未闭合的内联热词标签，已安全剥离并跳过本次写入"
+        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
     ),
     "malformed_sentinel": (
-        "model emitted a malformed inline hotword tag; stripped safely without writing "
-        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+        "模型输出了格式异常的内联热词标签，已安全剥离并跳过本次写入"
+        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
     ),
     "invalid_json": (
-        "model emitted invalid JSON inside the inline hotword block; stripped safely without writing "
-        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+        "模型在内联热词块中输出了无效 JSON，已安全剥离并跳过本次写入"
+        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
     ),
     "invalid_payload": (
-        "model emitted a non-object inline hotword payload; stripped safely without writing "
-        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+        "模型输出的内联热词载荷不是 JSON 对象，已安全剥离并跳过本次写入"
+        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
     ),
     "unsupported_version": (
-        "model emitted an unsupported inline hotword protocol version; skipped writing "
-        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+        "模型输出了不支持的内联热词协议版本，已跳过本次写入"
+        "（可重说一遍，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
     ),
     "invalid_ops_list": (
-        "model emitted a missing, empty, or over-limit ops list; skipped writing "
-        "(split into smaller commands or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+        "模型输出的 ops 列表缺失、为空或超出单轮上限，已跳过本次写入"
+        "（可拆分指令重说，或改用 'agent-voice-input hotwords add' / 'hotwords remove'）。"
     ),
     "secret_blocked": (
-        "matched secret-redaction patterns; dictionary write skipped for safety "
-        "(credentials are never stored in personal.txt)."
+        "本次口述或内联指令命中凭据脱敏规则，已安全拦截并跳过本次内联热词写入。"
     ),
     "invalid_op": (
-        "model emitted an unsupported inline hotword operation; skipped writing "
-        "(run 'agent-voice-input hotwords add' or 'agent-voice-input hotwords remove')."
+        "模型输出了不支持的操作类型，已跳过该被拒操作"
+        "（如需修改词库，请直接运行 'agent-voice-input hotwords add' 或 'hotwords remove'）。"
     ),
     "invalid_term": (
-        "term failed personal.txt validation (empty or disallowed characters); "
-        "run 'agent-voice-input hotwords add <term>' to verify syntax."
+        "词条未通过 personal.txt 校验（为空或含禁用字符），已跳过该被拒操作；"
+        "可先运行 'agent-voice-input hotwords check' 只读检查词库文件，"
+        "确认写法合法后再按需用 'agent-voice-input hotwords add <term>' 或 'hotwords remove <term>' 写入修改。"
     ),
     "invalid_alias": (
-        "alias failed personal.txt validation (empty, disallowed characters, or invalid for case update); "
-        "run 'agent-voice-input hotwords add <term> --alias <alias>' to verify syntax."
+        "别名未通过校验（为空、含禁用字符，或用于不支持别名的改大小写操作），已跳过该被拒操作；"
+        "可先运行 'agent-voice-input hotwords check <term>' 只读查看词条，"
+        "确认写法合法后再按需用 'agent-voice-input hotwords add <term> --alias <alias>' "
+        "或 'hotwords remove <term> --alias <alias>' 写入修改。"
     ),
     "short_ascii_alias": (
-        "ASCII alias is shorter than 3 characters (skipped to avoid false replacements); "
-        "use a longer mishearing alias or run 'agent-voice-input hotwords add <term> --alias <alias>'."
+        "纯 ASCII 别名短于 3 个字符，已跳过该被拒操作以避免误替换；"
+        "请改用更长的误听别名，或用 'agent-voice-input hotwords add <term> --alias <alias>' 手动添加。"
     ),
     "self_alias": (
-        "alias matched the canonical term itself and was skipped; "
-        "use a distinct mishearing alias via 'agent-voice-input hotwords add <term> --alias <alias>'."
+        "别名与规范词条本身相同，已跳过该被拒操作；"
+        "请使用不同的误听别名，并通过 'agent-voice-input hotwords add <term> --alias <alias>' 添加。"
     ),
     "ungrounded": (
-        "referenced term or alias did not match this or recent speech (applies to add-alias / remove ops); "
-        "repeat the exact word aloud or run 'agent-voice-input hotwords add' / 'hotwords remove'."
+        "引用的词条或别名未在本轮或近期口述中出现（适用于新增别名或删除操作），已跳过该被拒操作；"
+        "请清晰重说对应词条，或直接运行 'agent-voice-input hotwords add' / 'hotwords remove'。"
     ),
     "folded_remove_add": (
-        "informational: remove + re-add with different casing was folded into an in-place case update "
-        "(existing aliases and metadata preserved)."
+        "提示：同轮“先删后加且仅大小写不同”已自动折叠为就地改大小写（保留原有别名与置顶等元数据）。"
     ),
     "suppress_unreadable": (
-        "suppress.txt could not be safely read (permissions, symlink, or I/O error); "
-        "check the file beside 'agent-voice-input hotwords path' and run 'agent-voice-input hotwords check'."
+        "无法安全读取 suppress.txt（权限异常、软链或 I/O 错误），已跳过该被拒操作；"
+        "请检查 'agent-voice-input hotwords path' 同级目录中的 suppress.txt 并运行 'agent-voice-input hotwords check'。"
     ),
     "suppressed": (
-        "term or alias is blocked by suppress.txt; check suppress.txt next to 'agent-voice-input hotwords path' "
-        "or inspect via 'agent-voice-input hotwords list'."
+        "词条或别名已被 suppress.txt 屏蔽，已跳过该被拒操作；"
+        "请运行 'agent-voice-input hotwords check <term>' 查看整词与别名屏蔽状态，"
+        "或在 'agent-voice-input hotwords path' 同级目录编辑 suppress.txt。"
     ),
     "conflict": (
-        "conflicting commands in the same turn or collision with an existing term/alias; "
-        "inspect via 'agent-voice-input hotwords check <term>' or 'hotwords list', then update via CLI."
+        "同轮指令存在冲突，或与既有词条/别名冲突，已跳过该被拒操作；"
+        "请运行 'agent-voice-input hotwords check <term>' 或 'agent-voice-input hotwords list' 排查后通过 CLI 修改。"
     ),
     "entry_limit": (
-        "personal.txt reached the maximum entry limit; prune unused entries with "
-        "'agent-voice-input hotwords list' and 'agent-voice-input hotwords remove <term>'."
+        "personal.txt 已达到最大词条数上限，已跳过该被拒操作；"
+        "请先运行 'agent-voice-input hotwords list' 排查，并用 'agent-voice-input hotwords remove <term>' 清理不常用词条。"
     ),
     "max_aliases": (
-        "entry reached the maximum alias limit (5); remove unused aliases via "
-        "'agent-voice-input hotwords remove <term> --alias <alias>'."
+        "该词条已达到别名数量上限（5 个），已跳过该被拒操作；"
+        "请先运行 'agent-voice-input hotwords remove <term> --alias <alias>' 移除无用别名。"
     ),
     "protected": (
-        "entry is protected by '!' pin or '# keep' and cannot be deleted by voice; "
-        "run 'agent-voice-input hotwords remove <term> --pin' or edit personal.txt ('agent-voice-input hotwords path')."
+        "该词条受 '!' 置顶或 '# keep' 保护，无法通过语音删除；"
+        "仅解除 '!' 置顶可运行 'agent-voice-input hotwords remove <term> --pin'（保留词条且不解除 '# keep'），"
+        "解除 '# keep' 请手工编辑 'agent-voice-input hotwords path' 指向的 personal.txt，"
+        "确认要整词删除则显式运行 'agent-voice-input hotwords remove <term>'。"
     ),
     "duplicate": (
-        "term or alias already exists (or casing already matches) in personal.txt; "
-        "run 'agent-voice-input hotwords check <term>' to inspect, or 'hotwords add' to adjust pin/aliases."
+        "词条或别名已存在于 personal.txt（或大小写已一致），未重复写入；"
+        "可运行 'agent-voice-input hotwords check <term>' 只读查看详情，或用 'agent-voice-input hotwords add' 补充置顶/别名。"
     ),
     "not_found": (
-        "term or alias to remove was not found in personal.txt; "
-        "run 'agent-voice-input hotwords list' or 'agent-voice-input hotwords check <term>' to verify."
+        "在 personal.txt 中未找到待删除的词条或别名；"
+        "请运行 'agent-voice-input hotwords check <term>' 或 'agent-voice-input hotwords list' 核对。"
     ),
     "lock_busy": (
-        "hotwords file lock was busy during concurrent access; "
-        "repeat the voice command or run 'agent-voice-input hotwords add' / 'hotwords remove'."
+        "并发编辑导致热词文件锁正忙，已跳过本次写入；"
+        "请稍后重说语音指令，或运行 'agent-voice-input hotwords add' / 'hotwords remove'。"
     ),
     "write_error": (
-        "failed to write personal.txt (permissions, symlink, or I/O error); "
-        "check daemon.log and run 'agent-voice-input hotwords check'."
+        "写入 personal.txt 失败（权限异常、软链或 I/O 错误）；"
+        "请查看 daemon.log 并运行 'agent-voice-input hotwords check' 排查。"
     ),
 }
 

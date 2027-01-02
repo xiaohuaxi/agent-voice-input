@@ -591,13 +591,20 @@ class DaemonMultiprocessE2ETests(unittest.TestCase):
             )
 
             # --- 3b (G3). Real CLI `copy-last` <-> Unix `control.sock` IPC E2E ---
+            cli_home = sync_dir / "home"
+            cli_home.mkdir(parents=True, exist_ok=True)
             cli_env = {
-                **os.environ,
-                "PYTHONPATH": str(SRC_ROOT),
-                "PYTHONWARNINGS": "error::ResourceWarning",
-                "HOME": str(sync_dir / "home"),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(cli_home),
+                "XDG_CONFIG_HOME": str(cli_home / ".config"),
+                "XDG_CACHE_HOME": str(sync_dir / "cache"),
                 "XDG_RUNTIME_DIR": str(rt_dir),
+                "AGENT_VOICE_INPUT_HOME": str(cli_home / ".agent-voice-input"),
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt_dir),
+                "AGENT_VOICE_INPUT_CONFIG": "",
+                "PYTHONPATH": str(SRC_ROOT),
+                "PYTHONUNBUFFERED": "1",
+                "PYTHONWARNINGS": "error::ResourceWarning",
             }
 
             def _run_copy_last(*cli_args: str) -> subprocess.CompletedProcess[str]:

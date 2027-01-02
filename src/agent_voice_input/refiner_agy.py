@@ -1988,10 +1988,16 @@ class _AgyRpcChannel:
 class AgyRefiner(BaseRefiner):
     """Stage 2 text refiner backed by local Antigravity CLI (``agy acp``) with zero tools.
 
-    Lock-order contract (6 instance memory locks + 2 cross-process OS file locks):
-      Memory locks:
+    Lock-order contract (6 instance-state memory locks + 2 cross-process OS file locks;
+    separate from module-level leaf ``_AGY_INSTANCE_SEQ_LOCK`` and per-worker
+    ``_AgyWorker.stderr_lock`` / ``_stop_lock``):
+      Instance memory locks:
         ``thread_state.lock`` -> ``_worker_lock`` -> ``_state_lock`` -> ``_threads_lock``
         ``_worker_lock`` -> ``_workdir_lock`` / ``_procs_lock``
+      Module / worker locks:
+        - ``_AGY_INSTANCE_SEQ_LOCK`` (module-level leaf) and ``_AgyWorker.stderr_lock``
+          (worker-local leaf) never acquire any other lock.
+        - ``_AgyWorker._stop_lock`` -> ``_on_stopped`` -> ``_procs_lock`` (leaf).
       Invariants & serial paths:
         - ``_threads_lock``, ``_workdir_lock``, and ``_procs_lock`` never acquire
           ``_state_lock``, ``_worker_lock``, ``thread_state.lock``, or each other.
@@ -2001,18 +2007,22 @@ class AgyRefiner(BaseRefiner):
           serially (release-then-acquire, non-nested); ``drop_audio_thread`` releases
           ``_threads_lock`` before its bounded ``_worker_lock.acquire``.
       Deliberate memory-lock exception:
-        - ``_reap_evicted_worker`` (plus background ``_reap_idle_worker`` and
+        - ``_reap_evicted_worker`` (plus background ``_on_idle_timeout`` and
           ``_run_prewarm``) uses non-blocking ``_worker_lock.acquire(blocking=False)``
           so background cleanup never blocks or inverts against an active turn.
       Cross-process OS file locks (acquired under ``_workdir_lock`` on allocation/scan):
         ``.iso_mgr.lock`` -> ``<id>.lock`` (strictly ``blocking=False``; orphan cleanup
         checks legacy pre-R1 ``<id>/.lock`` non-blockingly first).
-      Deliberate file-lock exception:
+      Deliberate file-lock exceptions (both deadlock-free because every
+      ``.iso_mgr.lock -> <id>.lock`` holder strictly uses ``blocking=False`` on ``<id>.lock``):
+        - First-allocation orphan scan (``_ensure_iso_instance_locked`` and
+          ``_allocate_ephemeral_iso_dir``) still holds its own freshly acquired
+          ``<id>.lock`` when calling ``_cleanup_orphan_iso_dirs``, which attempts a
+          bounded timed acquire of ``.iso_mgr.lock`` (default ``0.2s``,
+          ``_AGY_ISO_MGR_LOCK_SCAN_TIMEOUT_SEC``) and skips cleanly on timeout.
         - ``_destroy_iso_dir`` -> ``_release_and_unlink_iso_lock(..., mgr_held=False)``
           already holds ``<id>.lock`` and attempts a bounded timed acquire of
-          ``.iso_mgr.lock`` (``timeout=1.0``). This reverse direction cannot deadlock
-          because every ``.iso_mgr.lock -> <id>.lock`` holder strictly uses
-          ``blocking=False`` on ``<id>.lock``; on timeout, ``<id>.lock`` is released
+          ``.iso_mgr.lock`` (``timeout=1.0``); on timeout, ``<id>.lock`` is released
           without unlinking and reclaimed by a future orphan scan.
     """
 

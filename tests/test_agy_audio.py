@@ -2851,6 +2851,8 @@ class TestAgyAudioPipelineAndCli(unittest.TestCase):
         from agent_voice_input.asr_base import BaseAsrProvider
 
         wav = _make_wav_bytes(0.4)
+        wav_turn11 = _make_wav_bytes(0.6)
+        self.assertNotEqual(wav, wav_turn11)
         now = [2000.0]
 
         def _clock() -> float:
@@ -2981,7 +2983,15 @@ class TestAgyAudioPipelineAndCli(unittest.TestCase):
                 self.assertIn("<personal_dictation_log", t9_text)
                 self.assertIn("sh-turn-1", t9_text)
 
-                # Turn 10: real in-flight cancel via deterministic block marker -> not committed to general_history, WAV stashed
+                # Snapshot persisted general/history.json & in-memory revision after turn 9
+                hist_path = harness.app_home / "general" / "history.json"
+                self.assertTrue(hist_path.is_file(), "turn 9 must have persisted general/history.json")
+                rev_after_9 = d1.general_history.revision
+                self.assertEqual(rev_after_9, 9)
+                hist_bytes_after_9 = hist_path.read_bytes()
+
+                # Turn 10: real in-flight cancel via deterministic block marker -> wait for task10.finalize_done
+                # (avoiding 2s control wait race before WAV stash & last_result publish), history strictly unchanged
                 now[0] += 5.0
                 task10 = _QueuedUtterance(
                     seq_id=10,
@@ -3000,29 +3010,52 @@ class TestAgyAudioPipelineAndCli(unittest.TestCase):
                 cancel_resp = d1.handle_control({"cmd": "cancel"})
                 self.assertTrue(cancel_resp.get("ok"), cancel_resp)
                 with d1._commit_cv:
-                    self.assertTrue(d1._commit_cv.wait_for(lambda: task10.commit_done, timeout=15.0))
+                    self.assertTrue(d1._commit_cv.wait_for(lambda: task10.finalize_done, timeout=15.0))
+                self.assertEqual((d1.last_result or {}).get("seq_id"), 10)
                 self.assertEqual((d1.last_result or {}).get("skipped_reason"), "cancelled")
                 failed_after_cancel = list_failed_audios(harness.runtime_dir)
-                self.assertGreaterEqual(len(failed_after_cancel), 1)
+                self.assertEqual(len(failed_after_cancel), 1)
+                turn10_stashed = failed_after_cancel[0]
+                turn10_stashed_size = turn10_stashed.stat().st_size
+                self.assertEqual(turn10_stashed_size, len(wav))
+                failed_after_cancel_set = set(failed_after_cancel)
                 self.assertEqual(len(plat1.pasted), 9)
+                self.assertEqual(d1.general_history.revision, rev_after_9)
+                self.assertEqual(hist_path.read_bytes(), hist_bytes_after_9)
 
-                # Turn 11: auth error -> recoverable failure stashed, NOT committed to general_history
+                # Turn 11: real ACP session/prompt auth error with distinct 0.6s WAV -> stashed & NOT committed to history
+                prompts_before_11 = len(harness.rpc_events("session/prompt"))
                 now[0] += 5.0
-                _enqueue_and_wait(d1, wav, seq_id=11, win=win)
+                _enqueue_and_wait(d1, wav_turn11, seq_id=11, win=win)
+                self.assertEqual((d1.last_result or {}).get("seq_id"), 11)
                 self.assertFalse((d1.last_result or {}).get("ok"))
+                p_evs_11 = harness.rpc_events("session/prompt")
+                self.assertEqual(len(p_evs_11), prompts_before_11 + 1)
+                t11_audio_items = [it for it in p_evs_11[-1]["items"] if it.get("type") == "audio"]
+                self.assertEqual(len(t11_audio_items), 1)
+                self.assertIn("agy login", str((d1.last_result or {}).get("error") or "").lower())
                 self.assertEqual(len(plat1.pasted), 9)
+                self.assertEqual(d1.general_history.revision, rev_after_9)
+                self.assertEqual(hist_path.read_bytes(), hist_bytes_after_9)
                 failed_after_err = list_failed_audios(harness.runtime_dir)
-                self.assertGreaterEqual(len(failed_after_err), 2)
+                new_turn11_wavs = [p for p in failed_after_err if p not in failed_after_cancel_set]
+                self.assertEqual(len(new_turn11_wavs), 1)
+                turn11_stashed = new_turn11_wavs[0]
+                turn11_stashed_size = turn11_stashed.stat().st_size
+                self.assertEqual(turn11_stashed_size, len(wav_turn11))
+                self.assertGreater(turn11_stashed_size, turn10_stashed_size)
+                self.assertEqual(t11_audio_items[0]["decoded_len"], turn11_stashed_size)
 
                 # copy-last 1 recovers latest delivered turn ("sh-turn-9") without shifting onto cancelled/failed turns
                 cl_resp = d1.handle_control({"cmd": "copy_last", "index": 1})
                 self.assertTrue(cl_resp.get("ok"), cl_resp)
                 self.assertEqual(plat1.clipboard_only, ["sh-turn-9"])
 
-                # retry stashed failed WAV after error clears -> recovers cleanly via single-hop agy
+                # retry specifically the turn 11 stashed failed WAV after auth error clears -> recovers cleanly via single-hop agy
+                prompts_before_retry = len(harness.rpc_events("session/prompt"))
                 harness.set_cfg({"reply_text": "sh-retry-recovered"})
                 retry_res = run_pipeline_once(
-                    failed_after_err[0],
+                    turn11_stashed,
                     cfg=cfg_sh,
                     asr_provider=d1.asr_provider,
                     refiner=d1.refiner,
@@ -3035,6 +3068,14 @@ class TestAgyAudioPipelineAndCli(unittest.TestCase):
                 )
                 self.assertTrue(retry_res.ok)
                 self.assertEqual(retry_res.final_text, "sh-retry-recovered")
+                p_evs_retry = harness.rpc_events("session/prompt")
+                self.assertEqual(len(p_evs_retry), prompts_before_retry + 1)
+                retry_audio_items = [it for it in p_evs_retry[-1]["items"] if it.get("type") == "audio"]
+                self.assertEqual(len(retry_audio_items), 1)
+                self.assertEqual(retry_audio_items[0]["decoded_len"], turn11_stashed_size)
+                self.assertNotEqual(retry_audio_items[0]["decoded_len"], turn10_stashed_size)
+                self.assertEqual(d1.general_history.revision, rev_after_9)
+                self.assertEqual(hist_path.read_bytes(), hist_bytes_after_9)
 
                 iso_root_1 = asr_sh._engine._get_iso_root()
             finally:
@@ -3043,9 +3084,9 @@ class TestAgyAudioPipelineAndCli(unittest.TestCase):
             if iso_root_1 is not None:
                 self.assertFalse(iso_root_1.exists())
 
-            hist_path = harness.app_home / "general" / "history.json"
             self.assertTrue(hist_path.is_file(), "single-hop agy must persist general/history.json")
-            persisted_raw = hist_path.read_text(encoding="utf-8")
+            self.assertEqual(hist_path.read_bytes(), hist_bytes_after_9)
+            persisted_raw = hist_bytes_after_9.decode("utf-8")
             self.assertIn("sh-turn-1", persisted_raw)
             self.assertIn("sh-turn-9", persisted_raw)
             self.assertNotIn("sh-retry-recovered", persisted_raw)

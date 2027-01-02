@@ -456,18 +456,33 @@ class StatefulSimulatedPlatform:
             return False
 
     def deferred_paste_probe(self, shim_instance_id: int, **kw) -> DeferredProbeResult | None:
-        del kw
         with self._lock:
             self._tick_restore_locked(self._clock.mono())
             self.probe_count += 1
             self._cond.notify_all()
             if shim_instance_id != self.shim_instance_id:
                 return None
+            if self._deferred_platform_kind == "macos":
+                want_hwnd = int(kw.get("want_title_for_hwnd") or 0)
+                want_hwnds = tuple(
+                    int(h) for h in (kw.get("want_title_for_hwnds") or ()) if int(h) > 0
+                )
+                title_requested = (want_hwnd > 0 and want_hwnd == self.fg.hwnd) or (
+                    self.fg.hwnd in want_hwnds
+                )
+                probe_title = self.fg.title if title_requested else ""
+            elif self._deferred_platform_kind in ("windows", "wsl"):
+                want_hwnds = tuple(int(h) for h in (kw.get("want_hwnds") or ()) if int(h) > 0)
+                probe_title = (
+                    self.fg.title if (not want_hwnds or self.fg.hwnd in want_hwnds) else ""
+                )
+            else:
+                probe_title = self.fg.title
             return DeferredProbeResult(
                 bundle_id=self.fg.bundle_id,
                 app_pid=self.fg.pid,
                 hwnd=self.fg.hwnd,
-                title=self.fg.title,
+                title=probe_title,
                 clipboard_seq=self.clip_seq,
                 mouse_buttons_down=self.mouse_buttons_down,
                 modifiers_down=self.modifiers_down,
@@ -3684,20 +3699,23 @@ class TestJourney11HealthcheckSeamRegressions(unittest.TestCase):
             surface_id="surf-A",
             title=f"claude [#{uuid_v4}] · repo",
         )
-        win_a_third_sess = ForegroundWindow(
+        # Distinct Ghostty surface surf-B inside the same window (hwnd=501):
+        # isolates surf-A's queued away slot via real mac_shim/Ghostty `wrong_target` -> `same_window_away`
+        # while verifying `session_conflict` on surf-B never arms a zombie slot or bleeds into surf-A.
+        win_b_third_sess = ForegroundWindow(
             hwnd=501,
             pid=5001,
             process="Ghostty",
             bundle_id="com.mitchellh.ghostty",
-            surface_id="surf-A",
+            surface_id="surf-B",
             title="claude [#77776666] · repo",
         )
-        win_a_other_sess = ForegroundWindow(
+        win_b_other_sess = ForegroundWindow(
             hwnd=501,
             pid=5001,
             process="Ghostty",
             bundle_id="com.mitchellh.ghostty",
-            surface_id="surf-A",
+            surface_id="surf-B",
             title="claude [#99998888] · repo",
         )
         win_away = ForegroundWindow(
@@ -3709,7 +3727,30 @@ class TestJourney11HealthcheckSeamRegressions(unittest.TestCase):
         )
 
         class _ConflictAwareMacPlatform(StatefulSimulatedPlatform):
-            """Minimal local override distinguishing same-surface session switch as session_conflict."""
+            """Minimal local override distinguishing same-surface session switch as session_conflict
+            and recording probe title-request adherence + actual foreground session at delivery time.
+            """
+
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self.probe_history: list[tuple[tuple[int, ...], str]] = []
+                self.delivered_fg_records: list[tuple[str, str, str]] = []
+
+            def deferred_paste_probe(self, shim_instance_id: int, **kw) -> DeferredProbeResult | None:
+                res = super().deferred_paste_probe(shim_instance_id, **kw)
+                want_hwnds = tuple(
+                    int(h) for h in (kw.get("want_title_for_hwnds") or ()) if int(h) > 0
+                )
+                with self._lock:
+                    self.probe_history.append((want_hwnds, res.title if res is not None else ""))
+                return res
+
+            def deferred_paste_deliver(self, text: str, origin_win: ForegroundWindow, **kw) -> tuple[str, bool]:
+                status, used_clip = super().deferred_paste_deliver(text, origin_win, **kw)
+                if status == "pasted":
+                    with self._lock:
+                        self.delivered_fg_records.append((self.fg.surface_id, self.fg.title, text))
+                return status, used_clip
 
             def deliver_text(self, text: str, seq_id: int, target_hwnd: int = 0, **kw) -> PasteOutcome:
                 origin = kw.get("origin_window")
@@ -3743,15 +3784,24 @@ class TestJourney11HealthcheckSeamRegressions(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             d = _make_daemon(td, plat, timeout_sec=120, clock=clock)
+            wrong_target_settled = threading.Event()
+            orig_dp_log = d._deferred_paste._log
+
+            def _tracked_dp_log(msg: str) -> None:
+                orig_dp_log(msg)
+                if "deferred_paste wrong_target" in msg:
+                    wrong_target_settled.set()
+
+            d._deferred_paste._log = _tracked_dp_log
             try:
-                # 1) Utterance 1 from 8-hex session while away -> focus_changed arms slot
+                # 1) Utterance 1 from 8-hex session on surf-A while away -> focus_changed arms slot
                 t1 = _QueuedUtterance(seq_id=1, raw_wav=b"", audio_source="live", origin_win=win_a_short)
                 out1 = d._deliver_for_utterance(t1, "utterance A1 short", win_a_short)
                 self.assertEqual(out1.reason, "focus_changed")
                 self.assertTrue(t1.deferred_armed)
                 self.assertEqual(d._deferred_paste.pending_count(), 1)
 
-                # 2) Utterance 2 from resumed full RFC 4122 UUIDv4 on same surface while still away ->
+                # 2) Utterance 2 from resumed full RFC 4122 UUIDv4 on surf-A while still away ->
                 #    same_slot_queued forces clipboard_only anti-line-jump and merges into the SAME
                 #    compatible slot via 8-hex <-> UUIDv4 guard equivalence!
                 t2 = _QueuedUtterance(seq_id=2, raw_wav=b"", audio_source="live", origin_win=win_a_full)
@@ -3762,34 +3812,65 @@ class TestJourney11HealthcheckSeamRegressions(unittest.TestCase):
                 with d._deferred_paste._dp_lock:
                     self.assertEqual(len(d._deferred_paste._slots), 1)
 
-                # 3) User returns to same Ghostty surface, now switched to unrelated session #99998888:
-                #    Utterance 3 from distinct session #77776666 (no queued slot) hits session_conflict ->
-                #    clipboard fallback ONLY, ZERO zombie slot, and #a1b2c3d4's 2-item slot stays intact!
-                plat.set_fg(win_a_other_sess)
-                t3 = _QueuedUtterance(seq_id=3, raw_wav=b"", audio_source="live", origin_win=win_a_third_sess)
-                out3 = d._deliver_for_utterance(t3, "utterance A3 conflicted", win_a_third_sess)
+                # 3) User returns to the same Ghostty window (hwnd=501) on a DIFFERENT surface surf-B
+                #    whose session has switched to #99998888:
+                #    Utterance 3 from surf-B's old session #77776666 hits session_conflict ->
+                #    clipboard fallback ONLY, ZERO zombie slot, and surf-A's 2-item slot stays intact!
+                plat.set_fg(win_b_other_sess)
+                t3 = _QueuedUtterance(seq_id=3, raw_wav=b"", audio_source="live", origin_win=win_b_third_sess)
+                out3 = d._deliver_for_utterance(t3, "utterance B3 conflicted", win_b_third_sess)
                 self.assertEqual(out3.reason, "session_conflict")
                 self.assertTrue(out3.clipboard and not out3.pasted)
                 self.assertFalse(t3.deferred_armed)
-                self.assertEqual(plat.clip_text, "utterance A3 conflicted")
+                self.assertEqual(plat.clip_text, "utterance B3 conflicted")
                 self.assertEqual(d._deferred_paste.pending_count(), 2)
 
-                # Deterministic probe while foreground is on unrelated session #99998888:
-                # mailbox must NOT deliver A1/A2 into #99998888 and keeps both items safely queued!
-                probes_before = plat.probe_count
+                # Deterministic completion barrier on the real macOS path:
+                # Single away slot probes WITHOUT requesting AX title (probe.title == ""), enters
+                # deferred_paste_deliver -> Ghostty surface mismatch returns "wrong_target" ->
+                # _classify_macos_window_state requests hwnd=501 title and transitions slot to
+                # same_window_away without mis-delivering A1/A2 into surf-B!
                 d._deferred_paste.wake()
-                self.assertTrue(plat.wait_for_probes(probes_before + 1, timeout=3.0))
+                self.assertTrue(
+                    wrong_target_settled.wait(timeout=3.0),
+                    "mailbox did not finish wrong_target classification barrier on surf-B",
+                )
                 self.assertEqual(plat.pasted_by_target, [])
+                self.assertEqual(plat.delivered_fg_records, [])
                 self.assertEqual(d._deferred_paste.pending_count(), 2)
+                with d._deferred_paste._dp_lock:
+                    slot = next(iter(d._deferred_paste._slots.values()))
+                    self.assertEqual(slot.mode, "same_window_away")
+                    self.assertEqual(slot.wrong_target_count, 1)
+                    self.assertTrue(slot.away_title)
+                with plat._lock:
+                    probe_hist_snap = list(plat.probe_history)
+                # Confirm probe honored title-request contract: away probe omitted title; classify probe fetched it
+                self.assertTrue(
+                    any(hwnds == () and title == "" for hwnds, title in probe_hist_snap),
+                    f"expected single-away probe with empty title, got {probe_hist_snap!r}",
+                )
+                self.assertTrue(
+                    any(501 in hwnds and title == win_b_other_sess.title for hwnds, title in probe_hist_snap),
+                    f"expected title-requested probe returning surf-B title, got {probe_hist_snap!r}",
+                )
 
-                # 4) User switches Ghostty surface back to resumed UUIDv4 session ->
-                #    both A1 (8-hex) and A2 (UUIDv4) auto-paste in strict FIFO order; A3 never bleeds in!
+                # 4) User switches back to surf-A (resumed UUIDv4 session) ->
+                #    same_window_away probe requests hwnd=501 title, detects surf-A, and auto-pastes
+                #    both A1 (8-hex) and A2 (UUIDv4) in strict FIFO order into surf-A; B3 never bleeds in!
                 plat.set_fg(win_a_full)
                 d._deferred_paste.wake()
                 self.assertTrue(plat.wait_for_pasted_count(2, timeout=3.0))
                 self.assertEqual(
                     [t for _, _, t in plat.pasted_by_target],
                     ["utterance A1 short", "utterance A2 resumed"],
+                )
+                self.assertEqual(
+                    plat.delivered_fg_records,
+                    [
+                        ("surf-A", win_a_full.title, "utterance A1 short"),
+                        ("surf-A", win_a_full.title, "utterance A2 resumed"),
+                    ],
                 )
                 self.assertEqual(d._deferred_paste.pending_count(), 0)
             finally:

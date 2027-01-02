@@ -2767,12 +2767,13 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
         from agent_voice_input.control_ipc import append_diag_record
         from agent_voice_input.diagnose import (
             _INLINE_HOTWORD_REASON_GUIDANCE,
+            SessionTracker,
             collect_live_diagnostics,
             format_live_diagnostics_markdown,
         )
         from agent_voice_input.inline_hotwords import INLINE_HOTWORD_REASON_CODES
 
-        # 1. Exhaustive 1:1 coverage of every whitelisted reason code (zero drift, no telemetry wording)
+        # 1. Exhaustive 1:1 coverage of every whitelisted reason code (Chinese guidance + CLI commands, zero telemetry wording)
         self.assertEqual(set(_INLINE_HOTWORD_REASON_GUIDANCE.keys()), set(INLINE_HOTWORD_REASON_CODES))
         for code, msg in _INLINE_HOTWORD_REASON_GUIDANCE.items():
             self.assertIsInstance(msg, str)
@@ -2780,6 +2781,10 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
             self.assertNotIn("\n", msg, code)
             self.assertNotIn("telemetry", msg.lower(), code)
             self.assertNotIn("遥测", msg, code)
+            self.assertTrue(
+                any("\u4e00" <= ch <= "\u9fff" for ch in msg),
+                f"reason {code!r} must include Chinese guidance: {msg!r}",
+            )
         for cli_code in (
             "duplicate",
             "ungrounded",
@@ -2794,15 +2799,65 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
             "max_aliases",
             "lock_busy",
             "write_error",
+            "invalid_term",
+            "invalid_alias",
         ):
             self.assertIn("agent-voice-input hotwords", _INLINE_HOTWORD_REASON_GUIDANCE[cli_code], cli_code)
 
+        # 1b. Specific CLI accuracy & non-overclaiming assertions (P1-6 + P2-3)
+        # invalid_term / invalid_alias: distinguish read-only check from write commands (never treat `add` as syntax check)
+        inv_term_msg = _INLINE_HOTWORD_REASON_GUIDANCE["invalid_term"]
+        self.assertIn("agent-voice-input hotwords check", inv_term_msg)
+        self.assertIn("只读", inv_term_msg)
+        self.assertIn("写入修改", inv_term_msg)
+        self.assertNotIn("verify syntax", inv_term_msg.lower())
+
+        inv_alias_msg = _INLINE_HOTWORD_REASON_GUIDANCE["invalid_alias"]
+        self.assertIn("agent-voice-input hotwords check <term>", inv_alias_msg)
+        self.assertIn("只读", inv_alias_msg)
+        self.assertIn("写入修改", inv_alias_msg)
+        self.assertNotIn("verify syntax", inv_alias_msg.lower())
+
+        # suppressed: direct users to `hotwords check <term>` (not `hotwords list`, which only lists personal.txt)
+        sup_msg = _INLINE_HOTWORD_REASON_GUIDANCE["suppressed"]
+        self.assertIn("agent-voice-input hotwords check <term>", sup_msg)
+        self.assertNotIn("hotwords list", sup_msg)
+
+        # protected: clearly distinguish `--pin` (unpin only), manual `# keep` edit, and explicit whole-term removal
+        prot_msg = _INLINE_HOTWORD_REASON_GUIDANCE["protected"]
+        self.assertIn("agent-voice-input hotwords remove <term> --pin", prot_msg)
+        self.assertIn("保留词条", prot_msg)
+        self.assertIn("# keep", prot_msg)
+        self.assertIn("agent-voice-input hotwords path", prot_msg)
+        self.assertIn("'agent-voice-input hotwords remove <term>'", prot_msg)
+
+        # protocol_literal_in_draft / invalid_op / secret_blocked: scoped accurately to rejected op / this write
+        proto_msg = _INLINE_HOTWORD_REASON_GUIDANCE["protocol_literal_in_draft"]
+        self.assertIn("本次内联热词写入", proto_msg)
+        self.assertNotIn("verbatim", proto_msg.lower())
+        self.assertNotIn("逐字保留", proto_msg)
+
+        inv_op_msg = _INLINE_HOTWORD_REASON_GUIDANCE["invalid_op"]
+        self.assertIn("该被拒操作", inv_op_msg)
+
+        sec_msg = _INLINE_HOTWORD_REASON_GUIDANCE["secret_blocked"]
+        self.assertIn("本次", sec_msg)
+        self.assertNotIn("never stored", sec_msg.lower())
+        self.assertNotIn("永不", sec_msg)
+
         # 2. End-to-end collect_live_diagnostics + Markdown rendering emits per-code guidance without plaintext leaks
         with tempfile.TemporaryDirectory(prefix="avi-diag-hw-guide-") as td:
-            rt = Path(td) / "rt"
+            home = Path(td)
+            app_dir = home / ".agent-voice-input"
+            rt = home / "rt"
+            app_dir.mkdir(mode=0o700)
             rt.mkdir(mode=0o700)
             env = {
-                "AGENT_VOICE_INPUT_HOME": td,
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "LOCALAPPDATA": str(home),
+                "APPDATA": str(home),
+                "AGENT_VOICE_INPUT_HOME": str(app_dir),
                 "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
                 "AGENT_VOICE_INPUT_CONFIG": "",
             }
@@ -2848,7 +2903,10 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
                     ],
                 },
             )
-            payload = collect_live_diagnostics(Config(), env, runtime_dir=rt, last=10)
+            with mock.patch.object(SessionTracker, "sync_session", return_value=None) as sync_mock:
+                payload = collect_live_diagnostics(Config(), env, runtime_dir=rt, last=10)
+            sync_mock.assert_called_once()
+            self.assertEqual(payload["session_match"], {"matched": False})
             # JSON contract unchanged: reason counts remain plain enum->int map with zero explanation fields added
             self.assertEqual(
                 payload["summary"]["inline_hotword_reason_counts"],
@@ -2879,9 +2937,8 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
             ungr_idx = md.index("  - `ungrounded`: ")
             self.assertLess(dup_idx, conf_idx)
             self.assertLess(conf_idx, ungr_idx)
-            self.assertIn("hotwords check <term>", md)
-            self.assertIn("hotwords list", md)
-            self.assertIn("hotwords remove <term> --pin", md)
+            self.assertIn(f"  - `suppressed`: {_INLINE_HOTWORD_REASON_GUIDANCE['suppressed']}", md)
+            self.assertIn(f"  - `protected`: {_INLINE_HOTWORD_REASON_GUIDANCE['protected']}", md)
             self.assertNotIn("SecretPlaintextHotword", md)
 
             # status --history stays compact single line with raw enum codes only
