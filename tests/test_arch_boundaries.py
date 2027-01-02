@@ -2082,12 +2082,14 @@ class TestM0BRegressionContracts(unittest.TestCase):
             lock.fileno()
 
         with self.assertRaises(_zerokit_file_lock.LockBusyError):
-            _zerokit_file_lock.acquire(lock_path, blocking=True, timeout=0.0, mode=0o600)
+            with _zerokit_file_lock.acquire(lock_path, blocking=True, timeout=0.0, mode=0o600):
+                pass
 
         # Second detach is idempotent and must not disturb the child's held flock.
         _os_compat.detach_file_lock_keep_child_flock(lock)
         with self.assertRaises(_zerokit_file_lock.LockBusyError):
-            _zerokit_file_lock.acquire(lock_path, blocking=True, timeout=0.0, mode=0o600)
+            with _zerokit_file_lock.acquire(lock_path, blocking=True, timeout=0.0, mode=0o600):
+                pass
 
         tree.proc.stdin.close()
         self.assertEqual(tree.proc.wait(timeout=5.0), 0)
