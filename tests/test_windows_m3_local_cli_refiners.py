@@ -4331,11 +4331,22 @@ foreach ($s in $samples) {
 }
 Write-Output "PS_LITERAL_OK"
 """
+            ps_env = {
+                **os.environ,
+                "POWERSHELL_UPDATECHECK": "Off",
+                "POWERSHELL_TELEMETRY_OPTOUT": "1",
+                "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+                "DOTNET_NOLOGO": "1",
+            }
             proc = subprocess.run(
-                [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_check],
+                [ps_exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_check],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                encoding="utf-8",
+                errors="replace",
+                env=ps_env,
+                timeout=60,
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
