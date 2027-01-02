@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.4] - 2027-01-02
+
+### Changed
+- **Vendored `py-zerokit 0.4.0` sync & `_os_compat.py` private-coupling removal (`_vendor/py_zerokit/`, `_os_compat.py`, `tests/test_arch_boundaries.py`, `scripts/run_windows_ci_tests.py`)**:
+  - Synced vendored `py-zerokit` from PyPI `0.3.1` to `0.4.0` (adding public POSIX `FileLock.release(unlock=False)` support while keeping `NotImplementedError` on Windows).
+  - Removed all `py_zerokit` private symbol coupling from `src/agent_voice_input/_os_compat.py`: replaced the `_unlock_fn` monkey-patch in `detach_file_lock_keep_child_flock()` with the public `lock.release(unlock=False)` API on POSIX (preserving zero-arg `lock.release()` on Windows), and moved Windows read-only open retry constants (`_WIN_OPEN_RETRY_WINERRORS` and `_WIN_OPEN_RETRY_DELAYS`) locally into `_os_compat.py` instead of reaching into `_zerokit_atomic_io` privates.
+  - Added POSIX real-subprocess inherited-`flock` regression coverage (G4, `test_detach_file_lock_keep_child_flock_posix_real_subprocess`, including idempotent second detach, unexpected-acquire fd cleanup, and reacquire after child exit), simulated Windows zero-arg detach / local read-only retry tests (`test_detach_file_lock_keep_child_flock_and_open_readonly_mocked_windows`), and updated `MAX_SKIPPED_BY_MODULE["tests.test_arch_boundaries"]` from `4` to `5` for the new POSIX-only subprocess test.
+- **Roadmap housekeeping (`ROADMAP.md`)**:
+  - Retired settled decision `D1` (keeping `H0` for inline hotword mixed sentences) and obsolete archived items (external free voice-IME Direction A and runtime multi-provider hot-switch tracking), recording runtime multi-provider hot-switch state machine under explicitly closed/rejected items (daemon restart is lightweight with recording and in-flight avoidance).
+
 ## [0.36.3] - 2027-01-02
 
 > Note: `0.36.1` and `0.36.2` were tagged only and not published to PyPI or GitHub Releases (`0.36.1` hit a 30s `pwsh` startup timeout in `tests/test_windows_m3_local_cli_refiners.py` on `ubuntu-latest` Python 3.13; `0.36.2` hit an `evict_connections() -> prepare_session()` lock race in `tests/test_agy_refiner.py` on `ubuntu-latest` Python 3.12 under coverage tracing); `0.36.3` carries forward all CLI explainability polish, lock-order/predicate/doc baseline cleanup, everyday journey offline tests from `0.36.1`, and the non-interactive `pwsh` test hardening from `0.36.2` alongside the deterministic eviction cleanup barrier fix below.
