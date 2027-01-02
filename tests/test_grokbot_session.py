@@ -48,7 +48,11 @@ from agent_voice_input.daemon_pipeline import (  # noqa: E402
 )
 from agent_voice_input.diagnose import mask_session_key  # noqa: E402
 from agent_voice_input.llm_common import AsrContext, AsrResult  # noqa: E402
-from agent_voice_input.platform_common import ForegroundWindow, PasteOutcome  # noqa: E402
+from agent_voice_input.platform_common import (  # noqa: E402
+    ForegroundWindow,
+    PasteOutcome,
+    invoke_same_window_verifier,
+)
 from agent_voice_input.refiner_agy import _compute_agy_context_delta  # noqa: E402
 from agent_voice_input.refiner_core import (  # noqa: E402
     BaseRefiner,
@@ -1463,12 +1467,27 @@ class TestGrokbotDaemonPipelineAndVerifier(unittest.TestCase):
             _setup_grokbot_env(home, slot=_SLOT_A, agent_id=_UUID_A, entries=[_user_entry(1, "A")])
             self.assertFalse(verifier(orig_win, deadline=time.monotonic() - 1.0))
 
-            # 6) Selection unreadable / exception -> False
+            # 6) Selection unreadable / exception -> propagates so delivery paths distinguish
+            #    probe failure from confirmed session switch, while invoke_same_window_verifier returns False
             with mock.patch(
                 "agent_voice_input.daemon_pipeline.read_grokbot_selection",
                 side_effect=RuntimeError("boom"),
             ):
-                self.assertFalse(verifier(orig_win))
+                with self.assertRaises(RuntimeError):
+                    verifier(orig_win)
+                self.assertFalse(invoke_same_window_verifier(verifier, orig_win))
+
+            # Underlying OSError & corrupt JSON also raise under raise_on_error=True
+            with mock.patch("agent_voice_input.workspace_grokbot.os.open", side_effect=OSError("io_err")):
+                with self.assertRaises(OSError):
+                    verifier(orig_win)
+                self.assertFalse(invoke_same_window_verifier(verifier, orig_win))
+            with mock.patch("agent_voice_input.workspace_grokbot.os.lstat", side_effect=OSError("lstat_err")):
+                with self.assertRaises(OSError):
+                    read_grokbot_selection(home=home, raise_on_error=True)
+            with mock.patch("agent_voice_input.workspace_grokbot.os.read", side_effect=OSError("read_err")):
+                with self.assertRaises(OSError):
+                    read_grokbot_selection(home=home, raise_on_error=True)
 
             sel_blob = (
                 _persist_dir(home)
@@ -1479,7 +1498,41 @@ class TestGrokbotDaemonPipelineAndVerifier(unittest.TestCase):
                     or ""
                 )
             )
+            saved_sel_bytes = sel_blob.read_bytes()
+            # Corrupt / non-dict / wrong-schema / missing-value / empty .blob and .kblob raise ValueError/OSError
+            for bad_blob, exc_cls in (
+                (b"{corrupt", ValueError),
+                (b"[1,2,3]", ValueError),
+                (b'{"schemaVersion":99,"value":{"agentId":"' + _UUID_A.encode("ascii") + b'"}}', ValueError),
+                (b'{"schemaVersion":1}', ValueError),
+                (b"", OSError),
+            ):
+                sel_blob.write_bytes(bad_blob)
+                with self.assertRaises(exc_cls):
+                    read_grokbot_selection(home=home, raise_on_error=True)
+            sel_kblob = (
+                _persist_dir(home)
+                / (
+                    encode_grokbot_kblob_name(
+                        f"sand.client.slice.account.{urllib.parse.quote(_SLOT_A, safe='')}.selection.last-agent"
+                    )
+                    or ""
+                )
+            )
+            sel_kblob.write_bytes(b"corrupt_kblob")
+            with self.assertRaises(ValueError):
+                read_grokbot_selection(home=home, raise_on_error=True)
+            sel_kblob.unlink()
+            # Symlinked persistence dir / non-regular slice file raises OSError under raise_on_error=True
+            sym_target = Path(td) / "sym_target.blob"
+            sym_target.write_bytes(saved_sel_bytes)
             sel_blob.unlink()
+            sel_blob.symlink_to(sym_target)
+            with self.assertRaises(OSError):
+                read_grokbot_selection(home=home, raise_on_error=True)
+            sel_blob.unlink()
+            # Cleanly deleted selection file -> returns None (no exception), verifier returns False
+            self.assertIsNone(read_grokbot_selection(home=home, raise_on_error=True))
             self.assertFalse(verifier(orig_win))
 
             # 7) Different window / different app delegates to normal platform focus guard (returns True)

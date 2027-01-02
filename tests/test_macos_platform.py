@@ -14289,6 +14289,286 @@ class MacOSGrokBotDeferredClipboardTests(unittest.TestCase):
                     ("aborted", False),
                 )
                 self.assertEqual(details, ["rpc_failed"])
+
+                # 11) OperationCancelled: pre-send (last_sent_shim_id == 0) vs post-send (last_sent_shim_id > 0)
+                from agent_voice_input.cancel import OperationCancelled
+
+                details.clear()
+                plat._last_clipboard_paste_mono = 0.0
+                plat.async_clipboard_restore_sec = 0.0
+                plat._shim_rpc = mock.Mock(side_effect=OperationCancelled("pre_send"))  # type: ignore[method-assign]
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "x", orig, seq_id=16, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                        on_detail=details.append,
+                    ),
+                    ("aborted", False),
+                )
+                self.assertEqual(details, ["pre_commit_aborted"])
+                self.assertEqual(plat._last_clipboard_paste_mono, 0.0)
+
+                def _cancel_after_send(_req: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                    plat._rpc_tls.last_sent_shim_id = 7
+                    raise OperationCancelled("post_send")
+
+                details.clear()
+                plat._last_clipboard_paste_mono = 0.0
+                plat.async_clipboard_restore_sec = 0.0
+                plat._shim_rpc = _cancel_after_send  # type: ignore[method-assign]
+                self.assertEqual(
+                    plat.deferred_paste_deliver(
+                        "x", orig, seq_id=17, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                        on_detail=details.append,
+                    ),
+                    ("aborted", True),
+                )
+                self.assertEqual(details, ["rpc_failed"])
+                self.assertGreater(plat._last_clipboard_paste_mono, 0.0)
+                self.assertEqual(plat.async_clipboard_restore_sec, MACOS_CLIP_RESTORE_DELAY_SEC)
+
+                # 12) ver_ok == False AND now_after_ver >= eff_dl -> aborted + deadline_exceeded, zero RPCs
+                rpcs.clear()
+                details.clear()
+                clk2 = [700.0]
+
+                def _ver_overruns_eff_dl(_w: ForegroundWindow, *, deadline: float | None = None) -> bool:
+                    del deadline
+                    clk2[0] += 10.0
+                    return False
+
+                setattr(_ver_overruns_eff_dl, "_accepts_deadline", True)
+                plat._shim_rpc = lambda req, **kw: (rpcs.append(req), {"ok": True})[1]  # type: ignore[method-assign]
+                with (
+                    mock.patch("agent_voice_input.platform_macos.time.monotonic", side_effect=lambda: clk2[0]),
+                    mock.patch("agent_voice_input.platform_common.time.monotonic", side_effect=lambda: clk2[0]),
+                ):
+                    self.assertEqual(
+                        plat.deferred_paste_deliver(
+                            "x", orig, seq_id=18, expected_fallback_id=789, shim_instance_id=7,
+                            desktop_session_anchor=anchor, same_window_verifier=_ver_overruns_eff_dl,
+                            deadline=705.0, on_detail=details.append,
+                        ),
+                        ("aborted", False),
+                    )
+                self.assertEqual(details, ["deadline_exceeded"])
+                self.assertEqual(rpcs, [])
+            finally:
+                plat.close()
+
+    def test_p1_1_real_production_grokbot_verifier_oserror_vs_session_switch(self) -> None:
+        """Production _make_desktop_same_window_verifier distinguishes OSError/corrupt reads from real switch."""
+        import urllib.parse
+        from agent_voice_input.daemon_pipeline import _Stage1State, _make_desktop_same_window_verifier
+        from agent_voice_input.deferred_paste import extract_desktop_session_anchor
+        from agent_voice_input.session_ctx import SessionTracker
+        from agent_voice_input.workspace_grokbot import encode_grokbot_kblob_name
+
+        uuid_a = "11111111-1111-4111-8111-111111111111"
+        uuid_b = "22222222-2222-4222-8222-222222222222"
+        slot = "grok|acct_prod_test"
+        acct_enc = urllib.parse.quote(slot, safe="!'()*")
+
+        def _write_kblob(root: Path, key: str, value: object) -> Path:
+            fname = encode_grokbot_kblob_name(key)
+            assert fname is not None
+            path = root / fname
+            payload = json.dumps(key) + "\n" + json.dumps({"schemaVersion": 1, "value": value}) + "\n"
+            path.write_text(payload, encoding="utf-8")
+            return path
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = {"HOME": str(home)}
+            persist = home / "Library" / "Application Support" / "Grok Bot" / "sand-client-persistence"
+            persist.mkdir(parents=True)
+            _write_kblob(persist, "sand.client.slice.client-meta.account-slot", slot)
+            sel_key = f"sand.client.slice.account.{acct_enc}.selection.last-agent"
+            sel_path = _write_kblob(persist, sel_key, {"agentId": uuid_a})
+
+            orig = self._grok_win()
+            tracker = SessionTracker(home_dir=home, env=env)
+            st = _Stage1State(
+                t_total0=time.monotonic(),
+                win=orig,
+                grokbot_bound_sid=uuid_a,
+                grokbot_bound_account=acct_enc,
+            )
+            prod_verifier = _make_desktop_same_window_verifier(st, tracker=tracker, env=env)
+            self.assertIsNotNone(prod_verifier)
+            assert prod_verifier is not None
+            anchor = extract_desktop_session_anchor(prod_verifier)
+            self.assertIsNotNone(anchor)
+            assert anchor is not None
+
+            plat = MacOSPlatform(Config(), env=env, cache_dir=home / "c")
+            try:
+                fake_writer = object()
+                plat._has_managed_shim = lambda: True  # type: ignore[method-assign]
+                plat._shim_caps = frozenset({"paste_clip", "deferred_paste", "deferred_paste_clip"})
+                plat._get_live_writer_for_instance = lambda sid: fake_writer if sid == 7 else None  # type: ignore[method-assign]
+                plat._flush_shim_events = lambda timeout_sec=0.05: True  # type: ignore[method-assign]
+                plat.beep = lambda _k: None  # type: ignore[method-assign]
+
+                rpcs: list[dict[str, Any]] = []
+                plat._shim_rpc = lambda req, timeout_sec=5.0, **kw: (  # type: ignore[method-assign]
+                    {"ok": True, "hotkey_held": False}
+                    if req.get("cmd") == "key_state"
+                    else (
+                        rpcs.append(dict(req)),
+                        {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "Grok Bot"},
+                    )[1]
+                )
+
+                # 1) Inject OSError at low-level os.open (real production verifier + real read_grokbot_selection):
+                #    - Direct path deliver_text -> focus_changed (NEVER session_conflict!)
+                #    - Deferred path deferred_paste_deliver -> retry_later + fg_probe_failed, ZERO paste_cmd_v RPCs!
+                with (
+                    mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig),
+                    mock.patch("agent_voice_input.workspace_grokbot.os.open", side_effect=OSError("disk_io_error")),
+                ):
+                    out_direct_err = plat.deliver_text("hello", seq_id=1, origin_window=orig, same_window_verifier=prod_verifier)
+                    self.assertEqual((out_direct_err.pasted, out_direct_err.clipboard, out_direct_err.reason), (False, True, "focus_changed"))
+
+                    rpcs.clear()
+                    details: list[str] = []
+                    res_def_err = plat.deferred_paste_deliver(
+                        "hello", orig, seq_id=2, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=prod_verifier,
+                        on_detail=details.append,
+                    )
+                    self.assertEqual(res_def_err, ("retry_later", False))
+                    self.assertEqual(details, ["fg_probe_failed"])
+                    self.assertEqual(rpcs, [])
+
+                # 2) Inject OSError on read_grokbot_selection directly + corrupt JSON on disk -> same safe handling!
+                with (
+                    mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig),
+                    mock.patch("agent_voice_input.daemon_pipeline.read_grokbot_selection", side_effect=OSError("read_failed")),
+                ):
+                    out_direct_err2 = plat.deliver_text("hello", seq_id=3, origin_window=orig, same_window_verifier=prod_verifier)
+                    self.assertEqual(out_direct_err2.reason, "focus_changed")
+                    rpcs.clear()
+                    details.clear()
+                    res_def_err2 = plat.deferred_paste_deliver(
+                        "hello", orig, seq_id=4, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=prod_verifier,
+                        on_detail=details.append,
+                    )
+                    self.assertEqual(res_def_err2, ("retry_later", False))
+                    self.assertEqual(details, ["fg_probe_failed"])
+                    self.assertEqual(rpcs, [])
+
+                saved_sel = sel_path.read_text(encoding="utf-8")
+                sel_path.write_text("{truncated_json", encoding="utf-8")
+                try:
+                    with mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig):
+                        out_corrupt = plat.deliver_text("hello", seq_id=5, origin_window=orig, same_window_verifier=prod_verifier)
+                        self.assertEqual(out_corrupt.reason, "focus_changed")
+                    rpcs.clear()
+                    details.clear()
+                    res_corrupt = plat.deferred_paste_deliver(
+                        "hello", orig, seq_id=6, expected_fallback_id=789, shim_instance_id=7,
+                        desktop_session_anchor=anchor, same_window_verifier=prod_verifier,
+                        on_detail=details.append,
+                    )
+                    self.assertEqual(res_corrupt, ("retry_later", False))
+                    self.assertEqual(details, ["fg_probe_failed"])
+                    self.assertEqual(rpcs, [])
+                finally:
+                    sel_path.write_text(saved_sel, encoding="utf-8")
+
+                # 3) End-to-end PendingDeliveryMailbox recovery: transient OSError yields retry_later (slot kept alive,
+                #    zero Cmd+V), and once OSError clears the queued Grok Bot item automatically pastes!
+                from agent_voice_input.cancel import CancelToken
+                from agent_voice_input.deferred_paste import PendingDeliveryMailbox
+                from agent_voice_input.platform_common import DeferredProbeResult
+
+                io_fail = {"active": True}
+                real_open = os.open
+                mb_logs: list[str] = []
+                saw_retry = threading.Event()
+                saw_pasted = threading.Event()
+                mb_phase = {"in_grok": False}
+
+                def _flaky_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+                    if io_fail["active"] and str(path).startswith(str(persist)):
+                        raise OSError("transient_disk_io")
+                    return real_open(path, flags, *args, **kwargs)
+
+                def _mb_probe(_sid: int, **_kw: Any) -> DeferredProbeResult:
+                    if not mb_phase["in_grok"]:
+                        return DeferredProbeResult(bundle_id="com.apple.Safari", hwnd=0, app_pid=55, app_instances=0, key_down_count=1, mouse_down_count=1, key_count_available=True)
+                    return DeferredProbeResult(bundle_id="com.anysphere.sand", hwnd=200874, app_pid=47344, app_instances=1, key_down_count=1, mouse_down_count=1, key_count_available=True)
+
+                def _mb_log(msg: str) -> None:
+                    mb_logs.append(msg)
+                    if "detail=fg_probe_failed" in msg:
+                        saw_retry.set()
+                    if "deferred_paste delivered" in msg:
+                        saw_pasted.set()
+
+                plat._shim_rpc = lambda req, **kw: (rpcs.append(dict(req)), {"ok": True, "posted": True, "clipboard": True, "reason": "ok"})[1]  # type: ignore[method-assign]
+                rpcs.clear()
+                mb = PendingDeliveryMailbox(
+                    platform_kind="macos",
+                    deliver_lock=threading.Lock(),
+                    probe_fn=_mb_probe,
+                    deliver_fn=plat.deferred_paste_deliver,
+                    root_cancel_token=CancelToken(),
+                    log_fn=_mb_log,
+                    poll_interval_sec=0.01,
+                    settle_sec=0.0,
+                )
+                try:
+                    with mock.patch("agent_voice_input.workspace_grokbot.os.open", side_effect=_flaky_open):
+                        self.assertTrue(
+                            mb.enqueue(
+                                origin_win=orig, text="recover_after_io", seq_id=9, fallback_id=789,
+                                shim_instance_id=7, origin_shim_instance_id=7, timeout_sec=60,
+                                desktop_session_anchor=anchor, same_window_verifier=prod_verifier,
+                            )
+                        )
+                        mb_phase["in_grok"] = True
+                        mb.wake()
+                        self.assertTrue(saw_retry.wait(timeout=3.0))
+                        # Slot MUST still be alive and zero paste_cmd_v RPC sent while OSError persists!
+                        self.assertEqual(mb.pending_count(), 1)
+                        self.assertEqual(rpcs, [])
+                        # Clear transient OSError -> mailbox recovers and pastes automatically!
+                        io_fail["active"] = False
+                        mb.wake()
+                        self.assertTrue(saw_pasted.wait(timeout=3.0))
+                        self.assertEqual(mb.pending_count(), 0)
+                        self.assertEqual(len(rpcs), 1)
+                        self.assertEqual(rpcs[0]["text"], "recover_after_io")
+                finally:
+                    mb.close()
+
+                # 4) Genuine session switch on disk to uuid_b -> BOTH paths accurately report session_conflict!
+                plat._shim_rpc = lambda req, timeout_sec=5.0, **kw: (  # type: ignore[method-assign]
+                    {"ok": True, "hotkey_held": False}
+                    if req.get("cmd") == "key_state"
+                    else (
+                        rpcs.append(dict(req)),
+                        {"ok": True, "posted": False, "clipboard": True, "reason": "clipboard_only", "fg_process": "Grok Bot"},
+                    )[1]
+                )
+                _write_kblob(persist, sel_key, {"agentId": uuid_b})
+                with mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig):
+                    out_sw = plat.deliver_text("hello", seq_id=7, origin_window=orig, same_window_verifier=prod_verifier)
+                    self.assertEqual((out_sw.pasted, out_sw.clipboard, out_sw.reason), (False, True, "session_conflict"))
+                rpcs.clear()
+                details.clear()
+                res_sw = plat.deferred_paste_deliver(
+                    "hello", orig, seq_id=8, expected_fallback_id=789, shim_instance_id=7,
+                    desktop_session_anchor=anchor, same_window_verifier=prod_verifier,
+                    on_detail=details.append,
+                )
+                self.assertEqual(res_sw, ("aborted", False))
+                self.assertEqual(details, ["session_conflict"])
+                self.assertEqual(rpcs, [])
             finally:
                 plat.close()
 

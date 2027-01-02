@@ -90,6 +90,106 @@ func buildPasteCmdVReplyPayload(
     return payload
 }
 
+func makePasteCmdVReplyPayload(
+    seqId: Int,
+    ok: Bool,
+    posted: Bool,
+    clip: Bool?,
+    reason: String,
+    fgName: String,
+    clipSeq: Int?,
+    noFallbackWrite: Bool,
+    pasteboardGuard: PasteboardGuard,
+    canMonitorPasteShortcut: Bool,
+    hasListenEventAccess: () -> Bool = { CGPreflightListenEventAccess() },
+    pasteShortcutSeq: Int = 0
+) -> [String: Any] {
+    let pSeq: Int? = (clipSeq != nil && canMonitorPasteShortcut && hasListenEventAccess()) ? pasteShortcutSeq : nil
+    let consumedIds: [Int]? = (!posted && (clip == true || noFallbackWrite)) ? pasteboardGuard.consumedFallbackIdsSnapshot() : nil
+    return buildPasteCmdVReplyPayload(
+        seqId: seqId,
+        ok: ok,
+        posted: posted,
+        clip: clip,
+        reason: reason,
+        fgName: fgName,
+        clipSeq: clipSeq,
+        pasteShortcutSeq: pSeq,
+        consumedFallbackIds: consumedIds
+    )
+}
+
+func checkPastePostEventAccessPreflight(
+    seqId: Int,
+    pasteText: String?,
+    noFallbackWrite: Bool,
+    pasteboardGuard: PasteboardGuard,
+    canMonitorPasteShortcut: Bool,
+    pasteShortcutSeq: Int = 0,
+    preflightPostEventAccess: () -> Bool = { CGPreflightPostEventAccess() },
+    hasListenEventAccess: () -> Bool = { CGPreflightListenEventAccess() },
+    postAccessPrompted: inout Bool,
+    requestPostEventAccess: () -> Void = { DispatchQueue.main.async { _ = CGRequestPostEventAccess() } }
+) -> [String: Any]? {
+    if preflightPostEventAccess() {
+        return nil
+    }
+    if noFallbackWrite {
+        return makePasteCmdVReplyPayload(
+            seqId: seqId,
+            ok: true,
+            posted: false,
+            clip: false,
+            reason: "accessibility_denied",
+            fgName: "",
+            clipSeq: nil,
+            noFallbackWrite: true,
+            pasteboardGuard: pasteboardGuard,
+            canMonitorPasteShortcut: canMonitorPasteShortcut,
+            hasListenEventAccess: hasListenEventAccess,
+            pasteShortcutSeq: pasteShortcutSeq
+        )
+    }
+    let payload: [String: Any]
+    if let pasteTxt = pasteText {
+        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(pasteTxt)
+        payload = makePasteCmdVReplyPayload(
+            seqId: seqId,
+            ok: true,
+            posted: false,
+            clip: clipOk,
+            reason: clipOk ? "accessibility_denied" : "clipboard_failed",
+            fgName: "",
+            clipSeq: clipSeq,
+            noFallbackWrite: false,
+            pasteboardGuard: pasteboardGuard,
+            canMonitorPasteShortcut: canMonitorPasteShortcut,
+            hasListenEventAccess: hasListenEventAccess,
+            pasteShortcutSeq: pasteShortcutSeq
+        )
+    } else {
+        payload = makePasteCmdVReplyPayload(
+            seqId: seqId,
+            ok: true,
+            posted: false,
+            clip: nil,
+            reason: "accessibility_denied",
+            fgName: "",
+            clipSeq: nil,
+            noFallbackWrite: false,
+            pasteboardGuard: pasteboardGuard,
+            canMonitorPasteShortcut: canMonitorPasteShortcut,
+            hasListenEventAccess: hasListenEventAccess,
+            pasteShortcutSeq: pasteShortcutSeq
+        )
+    }
+    if !postAccessPrompted {
+        postAccessPrompted = true
+        requestPostEventAccess()
+    }
+    return payload
+}
+
 func normalizeMacAppProcessName(_ raw: String) -> String {
     let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return low.hasSuffix(".app") ? String(low.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines) : low
@@ -853,9 +953,7 @@ struct MacShimMain {
                                     finishCurrentPasteJob()
                                 }
                                 let replyPaste: (Bool, Bool?, String, String, Bool, Int?) -> Void = { posted, clip, reason, fgName, ok, clipSeq in
-                                    let pSeq: Int? = (clipSeq != nil && canMonitorPasteShortcut && CGPreflightListenEventAccess()) ? pasteShortcutSeq : nil
-                                    let consumedIds: [Int]? = (!posted && (clip == true || noFallbackWrite)) ? pasteboardGuard.consumedFallbackIdsSnapshot() : nil
-                                    writeJsonLine(buildPasteCmdVReplyPayload(
+                                    writeJsonLine(makePasteCmdVReplyPayload(
                                         seqId: seqId,
                                         ok: ok,
                                         posted: posted,
@@ -863,8 +961,10 @@ struct MacShimMain {
                                         reason: reason,
                                         fgName: fgName,
                                         clipSeq: clipSeq,
-                                        pasteShortcutSeq: pSeq,
-                                        consumedFallbackIds: consumedIds
+                                        noFallbackWrite: noFallbackWrite,
+                                        pasteboardGuard: pasteboardGuard,
+                                        canMonitorPasteShortcut: canMonitorPasteShortcut,
+                                        pasteShortcutSeq: pasteShortcutSeq
                                     ))
                                     completeJob()
                                 }
@@ -934,21 +1034,17 @@ struct MacShimMain {
                                     replyPaste(false, pasteTextOpt != nil ? false : nil, "paste_deadline_exceeded", "", true, nil)
                                     return
                                 }
-                                guard CGPreflightPostEventAccess() else {
-                                    if noFallbackWrite {
-                                        replyPaste(false, false, "accessibility_denied", "", true, nil)
-                                        return
-                                    }
-                                    if let pasteTxt = pasteTextOpt {
-                                        let (clipOk, clipSeq) = pasteboardGuard.writePersistentFallback(pasteTxt)
-                                        replyPaste(false, clipOk, clipOk ? "accessibility_denied" : "clipboard_failed", "", true, clipSeq)
-                                    } else {
-                                        replyPaste(false, nil, "accessibility_denied", "", true, nil)
-                                    }
-                                    if !postAccessPrompted {
-                                        postAccessPrompted = true
-                                        DispatchQueue.main.async { _ = CGRequestPostEventAccess() }
-                                    }
+                                if let deniedPayload = checkPastePostEventAccessPreflight(
+                                    seqId: seqId,
+                                    pasteText: pasteTextOpt,
+                                    noFallbackWrite: noFallbackWrite,
+                                    pasteboardGuard: pasteboardGuard,
+                                    canMonitorPasteShortcut: canMonitorPasteShortcut,
+                                    pasteShortcutSeq: pasteShortcutSeq,
+                                    postAccessPrompted: &postAccessPrompted
+                                ) {
+                                    writeJsonLine(deniedPayload)
+                                    completeJob()
                                     return
                                 }
                                 // Legacy Cmd+V only mode (no managed clipboard text)

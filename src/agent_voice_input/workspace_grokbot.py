@@ -116,7 +116,7 @@ def _resolve_eff_home(home: Path | None, env: Mapping[str, str] | None) -> Path:
     return Path(raw_home) if raw_home else Path.home()
 
 
-def _safe_persistence_root(home: Path) -> Path | None:
+def _safe_persistence_root(home: Path, *, raise_on_error: bool = False) -> Path | None:
     """Return ``<home>/Library/Application Support/Grok Bot/sand-client-persistence`` if real non-symlink dirs."""
     app_support = home / _PERSIST_REL[0] / _PERSIST_REL[1]
     grok_dir = app_support / _PERSIST_REL[2]
@@ -124,19 +124,33 @@ def _safe_persistence_root(home: Path) -> Path | None:
     for candidate in (grok_dir, persist_dir):
         try:
             st = os.lstat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
         except OSError:
+            if raise_on_error:
+                raise
             return None
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            if raise_on_error:
+                raise OSError("unsafe_persistence_root")
             return None
     return persist_dir
 
 
-def _open_regular_readonly(path: Path) -> tuple[int, os.stat_result] | None:
+def _open_regular_readonly(
+    path: Path, *, raise_on_error: bool = False
+) -> tuple[int, os.stat_result] | None:
     try:
         lst = os.lstat(path)
+    except FileNotFoundError:
+        return None
     except OSError:
+        if raise_on_error:
+            raise
         return None
     if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        if raise_on_error:
+            raise OSError("non_regular_file")
         return None
     flags = (
         os.O_RDONLY
@@ -150,14 +164,20 @@ def _open_regular_readonly(path: Path) -> tuple[int, os.stat_result] | None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             os.close(fd)
+            if raise_on_error:
+                raise OSError("non_regular_file")
             return None
         return fd, st
+    except FileNotFoundError:
+        return None
     except OSError:
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
                 pass
+        if raise_on_error:
+            raise
         return None
 
 
@@ -176,16 +196,25 @@ def _read_fd_bounded(fd: int, max_bytes: int) -> bytes | None:
     return b"".join(chunks)
 
 
-def _read_bounded_regular_bytes(path: Path, max_bytes: int) -> bytes | None:
-    opened = _open_regular_readonly(path)
+def _read_bounded_regular_bytes(
+    path: Path, max_bytes: int, *, raise_on_error: bool = False
+) -> bytes | None:
+    opened = _open_regular_readonly(path, raise_on_error=raise_on_error)
     if opened is None:
         return None
     fd, st = opened
     try:
         if st.st_size <= 0 or st.st_size > max_bytes:
+            if raise_on_error:
+                raise OSError("invalid_slice_size")
             return None
-        return _read_fd_bounded(fd, max_bytes)
+        data = _read_fd_bounded(fd, max_bytes)
+        if data is None and raise_on_error:
+            raise OSError("invalid_slice_size")
+        return data
     except OSError:
+        if raise_on_error:
+            raise
         return None
     finally:
         try:
@@ -291,35 +320,53 @@ def _parse_kblob_object(
     return obj if isinstance(obj, dict) else None
 
 
-def _read_slice_value(root: Path, logical_key: str, max_bytes: int) -> Any | None:
+def _read_slice_value(
+    root: Path,
+    logical_key: str,
+    max_bytes: int,
+    *,
+    raise_on_error: bool = False,
+) -> Any | None:
     obj: dict[str, Any] | None = None
     kfname = encode_grokbot_kblob_name(logical_key)
     if kfname is not None:
         kpath = root / kfname
-        kraw = _read_bounded_regular_bytes(kpath, max_bytes)
+        kraw = _read_bounded_regular_bytes(kpath, max_bytes, raise_on_error=raise_on_error)
         if kraw is not None:
             obj = _parse_kblob_object(kraw, expected_key=logical_key)
             if obj is None:
+                if raise_on_error:
+                    raise ValueError("malformed_kblob")
                 return None
         elif _path_exists_lstat(kpath):
+            if raise_on_error:
+                raise OSError("unreadable_kblob")
             return None
     if obj is None:
         fname = encode_grokbot_blob_name(logical_key)
         if fname is None:
             return None
-        raw = _read_bounded_regular_bytes(root / fname, max_bytes)
+        raw = _read_bounded_regular_bytes(root / fname, max_bytes, raise_on_error=raise_on_error)
         if raw is None:
             return None
         try:
             loaded = json.loads(raw.decode("utf-8", errors="strict"))
         except (UnicodeDecodeError, ValueError, RecursionError):
+            if raise_on_error:
+                raise ValueError("malformed_blob")
             return None
         if not isinstance(loaded, dict):
+            if raise_on_error:
+                raise ValueError("malformed_blob")
             return None
         obj = loaded
     if type(obj.get("schemaVersion")) is not int or obj["schemaVersion"] != _SUPPORTED_SCHEMA_VERSION:
+        if raise_on_error:
+            raise ValueError("unsupported_schema_version")
         return None
     if "value" not in obj:
+        if raise_on_error:
+            raise ValueError("missing_slice_value")
         return None
     return obj["value"]
 
@@ -329,22 +376,23 @@ def read_grokbot_selection(
     home: Path | None = None,
     env: Mapping[str, str] | None = None,
     deadline: float | None = None,
+    raise_on_error: bool = False,
 ) -> GrokbotSelection | None:
     """O(1) read of ``account-slot`` + ``selection.last-agent`` without directory scanning."""
     if deadline is not None and time.monotonic() >= deadline:
         return None
     eff_home = _resolve_eff_home(home, env)
-    root = _safe_persistence_root(eff_home)
+    root = _safe_persistence_root(eff_home, raise_on_error=raise_on_error)
     if root is None:
         return None
-    slot = _read_slice_value(root, _KEY_ACCOUNT_SLOT, _SLICE_MAX_BYTES)
+    slot = _read_slice_value(root, _KEY_ACCOUNT_SLOT, _SLICE_MAX_BYTES, raise_on_error=raise_on_error)
     acct = _encode_account_slot(slot)
     if acct is None:
         return None
     if deadline is not None and time.monotonic() >= deadline:
         return None
     sel_key = _KEY_ACCOUNT_FMT.format(acct=acct, suffix=_SUFFIX_LAST_AGENT)
-    sel_val = _read_slice_value(root, sel_key, _SLICE_MAX_BYTES)
+    sel_val = _read_slice_value(root, sel_key, _SLICE_MAX_BYTES, raise_on_error=raise_on_error)
     raw_aid = sel_val.get("agentId") if isinstance(sel_val, dict) else None
     if not isinstance(raw_aid, str) or not _AGENT_ID_RE.fullmatch(raw_aid):
         return None
@@ -366,6 +414,9 @@ def read_grokbot_selection(
         agent_id=raw_aid.lower(),
         replica_path=rep_path,
     )
+
+
+setattr(read_grokbot_selection, "_supports_raise_on_error", True)
 
 
 def resolve_grokbot_desktop_session(

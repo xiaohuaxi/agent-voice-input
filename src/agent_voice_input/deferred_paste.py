@@ -773,13 +773,27 @@ class PendingDeliveryMailbox:
         if is_deferred_target_multi_instance(origin_win, current_bundle_id=probe.bundle_id, current_app_instances=probe.app_instances):
             return "", "", "", "multi_instance"
         if not allow_same_window_away:
-            if (
-                probe.bundle_id.lower() != orig_bundle
-                or probe.hwnd != origin_win.hwnd
-                or (origin_win.pid > 0 and probe.app_pid != origin_win.pid)
-            ):
+            cur_bundle = (probe.bundle_id or "").strip().lower()
+            cur_pid = int(probe.app_pid or 0)
+            cur_hwnd = int(probe.hwnd or 0)
+            diff_app = bool(cur_bundle and orig_bundle and cur_bundle != orig_bundle)
+            diff_pid = bool(origin_win.pid > 0 and cur_pid > 0 and cur_pid != origin_win.pid)
+            same_app_or_pid = (
+                (bool(cur_bundle) and cur_bundle == orig_bundle)
+                or (origin_win.pid > 0 and cur_pid == origin_win.pid)
+            )
+            diff_win = bool(
+                same_app_or_pid and origin_win.hwnd > 0 and cur_hwnd > 0 and cur_hwnd != origin_win.hwnd
+            )
+            if diff_app or diff_pid or diff_win:
                 return "away", "", "", ""
-            return "", "", "", "same_window"
+            if (
+                cur_bundle == orig_bundle
+                and cur_hwnd == origin_win.hwnd
+                and (origin_win.pid <= 0 or cur_pid == origin_win.pid)
+            ):
+                return "", "", "", "same_window"
+            return "", "", "", "fg_probe_failed"
         if probe.bundle_id.lower() != orig_bundle or probe.hwnd != origin_win.hwnd:
             return "away", "", "", ""
         orig_ax, cur_t = normalize_terminal_title_for_drift(origin_win.raw_ax_title or ""), normalize_terminal_title_for_drift(probe.title or "")
@@ -831,6 +845,12 @@ class PendingDeliveryMailbox:
         key = self.resolve_target_key(origin_win, desktop_session_anchor=norm_desktop_anchor)
         if key is None or (key[0] == "macos_desktop_clip" and (not callable(same_window_verifier) or fb_id <= 0)):
             self._log(f"deferred_paste skipped (seq={seq_id}, reason=ineligible_target)")
+            return False
+        if key[0] == "macos_desktop_clip" and origin_sid != sid:
+            self._log(
+                f"deferred_paste skipped (seq={seq_id}, reason=origin_shim_changed, "
+                f"origin_shim={origin_sid}, outcome_shim={sid})"
+            )
             return False
         with self._dp_lock:
             if self._closed or seq_id <= self._invalid_through_seq:
@@ -1171,11 +1191,19 @@ class PendingDeliveryMailbox:
         if self._is_paused():
             self._deliver_lock.release()
             return
+        if _is_clipboard_channel(channel) and (busy_rem := self._clipboard_busy_remaining()) > 0.0:
+            self._deliver_lock.release()
+            if self._wait_interruptible_item(key, item, busy_rem):
+                with self._dp_lock:
+                    self._wake_immediate = True
+            return
 
         status, used_clipboard_paste, elapsed_ms, wrong_target_log, retry_log, emit_disarm_reason = "aborted", False, 0, "", "", ""
         deliver_detail = ""
         paused_pre_commit = False
         extra_disarmed: list[tuple[int, str]] = []
+        revoke_candidates: tuple[_PendingItem, ...] = ()
+        deliver_lock_held = True
         try:
             with self._dp_lock:
                 slot_now, rem_sec = self._slots.get(key), self._remaining_sec(item)
@@ -1184,6 +1212,7 @@ class PendingDeliveryMailbox:
                     if rem_sec <= 0.0 and self._pop_head_locked(key, item):
                         emit_disarm_reason = "expired"
                     return
+                revoke_candidates = tuple(slot_now.items)
                 self._inflight_item, self._inflight_key, self._inflight_cancelled, self._inflight_cancel_reason = item, key, False, ""
 
             def _pre_commit_ok() -> bool:
@@ -1244,9 +1273,10 @@ class PendingDeliveryMailbox:
                 try: self._on_clipboard_busy_locked()
                 except Exception: pass
         finally:
-            self._deliver_lock.release()
             next_mode, next_away_title, parked_reason = "away", "", ""
             if status == "wrong_target" and channel == "macos_direct":
+                self._deliver_lock.release()
+                deliver_lock_held = False
                 with self._dp_lock:
                     wt_cnt = self._slots[key].wrong_target_count if key in self._slots else 0
                 next_mode, next_away_title, parked_reason, fatal_re = self._classify_macos_window_state(
@@ -1255,57 +1285,64 @@ class PendingDeliveryMailbox:
                 if fatal_re:
                     status, emit_disarm_reason = "aborted", fatal_re
 
-            with self._dp_lock:
-                was_inflight, inflight_cancelled, inflight_reason = self._inflight_item is item, self._inflight_cancelled, self._inflight_cancel_reason
-                if was_inflight:
-                    self._inflight_item, self._inflight_key, self._inflight_cancelled, self._inflight_cancel_reason = None, None, False, ""
-                slot_fin = self._slots.get(key)
-                still_head = bool(slot_fin and slot_fin.items and slot_fin.items[0] is item)
-                if status == "pasted":
-                    if self._pop_head_locked(key, item) and slot_fin is not None and slot_fin.items:
-                        slot_fin.wrong_target_count = 0
-                        slot_fin.backoff_until = 0.0
+            try:
+                with self._dp_lock:
+                    was_inflight, inflight_cancelled, inflight_reason = self._inflight_item is item, self._inflight_cancelled, self._inflight_cancel_reason
+                    if was_inflight:
+                        self._inflight_item, self._inflight_key, self._inflight_cancelled, self._inflight_cancel_reason = None, None, False, ""
+                    slot_fin = self._slots.get(key)
+                    still_head = bool(slot_fin and slot_fin.items and slot_fin.items[0] is item)
+                    if status == "pasted":
+                        if self._pop_head_locked(key, item) and slot_fin is not None and slot_fin.items:
+                            slot_fin.wrong_target_count = 0
+                            slot_fin.backoff_until = 0.0
+                            slot_fin.last_retry_key = None
+                            self._wake_immediate = True
+                            self._dp_cv.notify_all()
+                    elif status == "wrong_target" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
+                        emit_wt = (slot_fin.wrong_target_count == 0) or (next_mode != slot_fin.mode) or (bool(parked_reason) and not (slot_fin.mode == "same_window_away" and not slot_fin.away_title))
+                        slot_fin.mode, slot_fin.away_title, slot_fin.wrong_target_count = next_mode, next_away_title, slot_fin.wrong_target_count + 1
                         slot_fin.last_retry_key = None
-                        self._wake_immediate = True
-                        self._dp_cv.notify_all()
-                elif status == "wrong_target" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
-                    emit_wt = (slot_fin.wrong_target_count == 0) or (next_mode != slot_fin.mode) or (bool(parked_reason) and not (slot_fin.mode == "same_window_away" and not slot_fin.away_title))
-                    slot_fin.mode, slot_fin.away_title, slot_fin.wrong_target_count = next_mode, next_away_title, slot_fin.wrong_target_count + 1
-                    slot_fin.last_retry_key = None
-                    if emit_wt:
-                        reason_sfx = f", reason={parked_reason}" if parked_reason else ""
-                        wrong_target_log = (
-                            f"deferred_paste wrong_target (seq={item.seq_id}, target={_deferred_target_label(item.origin_win, channel)}, "
-                            f"retries={min(slot_fin.wrong_target_count, self.MAX_WRONG_TARGET_TITLE_RETRIES)}/{self.MAX_WRONG_TARGET_TITLE_RETRIES}, "
-                            f"mode={next_mode}, parked={'true' if parked_reason else 'false'}{reason_sfx})"
-                        )
-                elif status == "retry_later" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
-                    if deliver_detail and (retry_key := (item.seq_id, deliver_detail)) != slot_fin.last_retry_key:
-                        slot_fin.last_retry_key = retry_key
-                        retry_log = (
-                            f"deferred_paste deferred_retry (seq={item.seq_id}, "
-                            f"target={_deferred_target_label(item.origin_win, channel)}, detail={deliver_detail})"
-                        )
-                elif status == "retry_backoff" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
-                    slot_fin.backoff_until = self._clock_fn() + self._send_input_backoff_sec
-                    if deliver_detail and (retry_key := (item.seq_id, deliver_detail)) != slot_fin.last_retry_key:
-                        slot_fin.last_retry_key = retry_key
-                        retry_log = (
-                            f"deferred_paste deferred_retry (seq={item.seq_id}, "
-                            f"target={_deferred_target_label(item.origin_win, channel)}, detail={deliver_detail})"
-                        )
-                elif status not in ("retry_later", "retry_backoff") or inflight_cancelled or self._closed or self._is_expired(item):
-                    self._pop_head_locked(key, item)
-                    if (
-                        not inflight_cancelled
-                        and not self._closed
-                        and deliver_detail in ("session_conflict", "multi_instance")
-                    ):
-                        extra_disarmed = self._filter_items_locked(
-                            lambda _it: True, deliver_detail, only_key=key
-                        )[0]
-                    if (was_inflight or emit_disarm_reason) and not emit_disarm_reason:
-                        emit_disarm_reason = inflight_reason or ("expired" if self._is_expired(item) else "aborted")
+                        if emit_wt:
+                            reason_sfx = f", reason={parked_reason}" if parked_reason else ""
+                            wrong_target_log = (
+                                f"deferred_paste wrong_target (seq={item.seq_id}, target={_deferred_target_label(item.origin_win, channel)}, "
+                                f"retries={min(slot_fin.wrong_target_count, self.MAX_WRONG_TARGET_TITLE_RETRIES)}/{self.MAX_WRONG_TARGET_TITLE_RETRIES}, "
+                                f"mode={next_mode}, parked={'true' if parked_reason else 'false'}{reason_sfx})"
+                            )
+                    elif status == "retry_later" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
+                        if deliver_detail and (retry_key := (item.seq_id, deliver_detail)) != slot_fin.last_retry_key:
+                            slot_fin.last_retry_key = retry_key
+                            retry_log = (
+                                f"deferred_paste deferred_retry (seq={item.seq_id}, "
+                                f"target={_deferred_target_label(item.origin_win, channel)}, detail={deliver_detail})"
+                            )
+                    elif status == "retry_backoff" and not inflight_cancelled and not self._closed and still_head and slot_fin is not None and not self._is_expired(item):
+                        slot_fin.backoff_until = self._clock_fn() + self._send_input_backoff_sec
+                        if deliver_detail and (retry_key := (item.seq_id, deliver_detail)) != slot_fin.last_retry_key:
+                            slot_fin.last_retry_key = retry_key
+                            retry_log = (
+                                f"deferred_paste deferred_retry (seq={item.seq_id}, "
+                                f"target={_deferred_target_label(item.origin_win, channel)}, detail={deliver_detail})"
+                            )
+                    elif status not in ("retry_later", "retry_backoff") or inflight_cancelled or self._closed or self._is_expired(item):
+                        self._pop_head_locked(key, item)
+                        if (
+                            channel == "macos_clipboard"
+                            and status == "aborted"
+                            and not self._closed
+                            and deliver_detail in ("session_conflict", "multi_instance")
+                        ):
+                            extra_disarmed = self._filter_items_locked(
+                                lambda it: any(it is old for old in revoke_candidates),
+                                deliver_detail,
+                                only_key=key,
+                            )[0]
+                        if (was_inflight or emit_disarm_reason) and not emit_disarm_reason:
+                            emit_disarm_reason = inflight_reason or ("expired" if self._is_expired(item) else "aborted")
+            finally:
+                if deliver_lock_held:
+                    self._deliver_lock.release()
 
         if wrong_target_log:
             self._log(wrong_target_log)

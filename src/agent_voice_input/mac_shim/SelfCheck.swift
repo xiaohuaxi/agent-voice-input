@@ -3392,6 +3392,48 @@ private func runPasteGuardSelfCheck() throws -> Int {
     let pmRes = try runDeferredCase(label: "v6_unrestorable_concealed", options: baseOpts)
     try assertPG(pmRes.outcome.ok && !pmRes.outcome.posted && !pmRes.outcome.clipboard && pmRes.outcome.reason == "unrestorable_snapshot" && pmRes.postCount == 0 && dpPb.changeCount == pmCc && dpPb.string(forType: .string) == "1password_secret", "v6 concealed clipboard yields unrestorable_snapshot with zero write")
 
+    // End-to-end --pasteboard-worker kPbReqFlagStrict roundtrip on isolated named pasteboard (NEVER general):
+    // Same partially-restorable multi-item clipboard ([.string, proprietary-only UTI]):
+    //   1) strict: true (requireRestorableSnapshot=true) -> worker rejects -> unrestorable_snapshot, zero write
+    //   2) strict: false (requireRestorableSnapshot=false) -> worker preserves .string item -> posted=true & restores .string
+    dpGuard.cancelPendingRestore()
+    dpPb.clearContents()
+    let partialTextItem = NSPasteboardItem()
+    _ = partialTextItem.setString("partial_keep_worker", forType: .string)
+    let partialPropItem = NSPasteboardItem()
+    _ = partialPropItem.setData(Data([4, 5, 6]), forType: NSPasteboard.PasteboardType("com.example.proprietary.worker.blob"))
+    try assertPG(dpPb.writeObjects([partialTextItem, partialPropItem]), "v6 seed partially-restorable multi-item clipboard for worker")
+    let partialCc = dpPb.changeCount
+    let reqCountBeforeStrict = dpGuard.workerRequestCount
+    let strictWorkerRes = try runDeferredCase(label: "v6_worker_strict_reject_partial", options: baseOpts)
+    try assertPG(dpGuard.workerRequestCount == reqCountBeforeStrict + 1, "v6 strict partial check must go through --pasteboard-worker")
+    try assertPG(strictWorkerRes.outcome.ok && !strictWorkerRes.outcome.posted && !strictWorkerRes.outcome.clipboard && strictWorkerRes.outcome.reason == "unrestorable_snapshot" && strictWorkerRes.postCount == 0 && dpPb.changeCount == partialCc && dpPb.string(forType: .string) == "partial_keep_worker", "v6 worker strict=true rejects partially-restorable clipboard with zero write")
+
+    let nonStrictOpts = ManagedPasteOptions(
+        noFallbackWrite: true,
+        requireRestorableSnapshot: false,
+        clearAfterPasteIfFallbackId: 0,
+        expectedKeyDownCount: 100,
+        expectedPasteShortcutSeq: 0,
+        expectedMouseDownCount: 42
+    )
+    let nonStrictWorkerRes = try runDeferredCase(label: "v6_worker_nonstrict_allow_partial", options: nonStrictOpts)
+    try assertPG(dpGuard.workerRequestCount == reqCountBeforeStrict + 2, "v6 non-strict partial check must also go through --pasteboard-worker")
+    try assertPG(nonStrictWorkerRes.outcome.ok && nonStrictWorkerRes.outcome.posted && nonStrictWorkerRes.outcome.clipboard && nonStrictWorkerRes.outcome.reason == "ok" && nonStrictWorkerRes.postCount == 1 && dpGuard.restorePending, "v6 worker strict=false allows same partially-restorable clipboard")
+    try assertPG(dpGuard.flushPendingRestore() && dpPb.string(forType: .string) == "partial_keep_worker", "v6 worker strict=false restores preserved text item from same clipboard")
+
+    // Single proprietary-only item via real --pasteboard-worker under strict=true -> unrestorable_snapshot, zero write
+    dpGuard.cancelPendingRestore()
+    dpPb.clearContents()
+    let propOnlyWorkerItem = NSPasteboardItem()
+    _ = propOnlyWorkerItem.setData(Data([7, 8, 9]), forType: NSPasteboard.PasteboardType("com.example.proprietary.only.worker"))
+    try assertPG(dpPb.writeObjects([propOnlyWorkerItem]), "v6 seed proprietary-only item for worker")
+    let propOnlyCc = dpPb.changeCount
+    let reqCountBeforePropOnly = dpGuard.workerRequestCount
+    let propOnlyWorkerRes = try runDeferredCase(label: "v6_worker_strict_reject_prop_only", options: baseOpts)
+    try assertPG(dpGuard.workerRequestCount == reqCountBeforePropOnly + 1, "v6 proprietary-only check must go through --pasteboard-worker")
+    try assertPG(propOnlyWorkerRes.outcome.ok && !propOnlyWorkerRes.outcome.posted && !propOnlyWorkerRes.outcome.clipboard && propOnlyWorkerRes.outcome.reason == "unrestorable_snapshot" && propOnlyWorkerRes.postCount == 0 && dpPb.changeCount == propOnlyCc, "v6 worker strict=true rejects proprietary-only item with zero write")
+
     // Pre-injection abort preserves fallback; successful paste promotes ONLY matching fallback_id AFTER postCmdV()
     let (_, slotAFbId) = dpGuard.writePersistentFallback("slot_a_text")
     try assertPG(slotAFbId != nil, "v6 seed slot A fallback")
@@ -3422,19 +3464,67 @@ private func runPasteGuardSelfCheck() throws -> Int {
     try assertPG(okKeepB.outcome.posted && okKeepB.postCount == 1 && dpGuard.restorePending, "v6 deferred paste over slot B succeeded")
     try assertPG(dpGuard.flushPendingRestore() && dpPb.string(forType: .string) == "slot_b_other_text" && dpGuard.activeFallbackId == slotBFbId!, "v6 non-matching slot B fallback preserved with original fallbackId")
 
-    // Reply payload formatting carries consumed_fallback_ids even when clip == false (noFallbackWrite failure)
-    let noFbPayload = buildPasteCmdVReplyPayload(
-        seqId: 77,
-        ok: true,
-        posted: false,
-        clip: false,
-        reason: "accessibility_denied",
-        fgName: "",
-        clipSeq: nil,
-        pasteShortcutSeq: nil,
-        consumedFallbackIds: [slotBFbId!]
+    // Real accessibility_denied preflight path (shared production checkPastePostEventAccessPreflight):
+    // 1) Record a genuine consumed fallback ID via recordPhysicalPasteShortcut(), keep another text on clipboard
+    dpGuard.recordPhysicalPasteShortcut()
+    try assertPG(dpGuard.consumedFallbackIdsSnapshot().contains(slotBFbId!), "v6 recordPhysicalPasteShortcut captures genuine consumed fallback id")
+    dpPb.clearContents()
+    _ = dpPb.setString("untouched_before_denied", forType: .string)
+    let deniedCc = dpPb.changeCount
+    var promptedNoFb = false
+    var promptCallsNoFb = 0
+    let grantedRes = checkPastePostEventAccessPreflight(
+        seqId: 76,
+        pasteText: "should_proceed",
+        noFallbackWrite: true,
+        pasteboardGuard: dpGuard,
+        canMonitorPasteShortcut: true,
+        pasteShortcutSeq: 9,
+        preflightPostEventAccess: { true },
+        hasListenEventAccess: { true },
+        postAccessPrompted: &promptedNoFb,
+        requestPostEventAccess: { promptCallsNoFb += 1 }
     )
-    try assertPG((noFbPayload["clipboard"] as? Bool) == false && (noFbPayload["reason"] as? String) == "accessibility_denied" && (noFbPayload["consumed_fallback_ids"] as? [Int]) == [slotBFbId!], "v6 noFallbackWrite failure reply carries clipboard=false and consumed_fallback_ids")
+    try assertPG(grantedRes == nil && !promptedNoFb && promptCallsNoFb == 0 && dpPb.changeCount == deniedCc, "v6 preflight granted returns nil without writing or prompting")
+
+    let deniedNoFbPayload = checkPastePostEventAccessPreflight(
+        seqId: 77,
+        pasteText: "must_not_clobber_clip",
+        noFallbackWrite: true,
+        pasteboardGuard: dpGuard,
+        canMonitorPasteShortcut: true,
+        pasteShortcutSeq: 9,
+        preflightPostEventAccess: { false },
+        hasListenEventAccess: { true },
+        postAccessPrompted: &promptedNoFb,
+        requestPostEventAccess: { promptCallsNoFb += 1 }
+    )
+    try assertPG(deniedNoFbPayload != nil, "v6 real accessibility_denied preflight returns early failure payload")
+    if let p = deniedNoFbPayload {
+        try assertPG((p["ok"] as? Bool) == true && (p["posted"] as? Bool) == false && (p["clipboard"] as? Bool) == false && (p["reason"] as? String) == "accessibility_denied" && p["clipboard_seq"] == nil && (p["consumed_fallback_ids"] as? [Int]) == dpGuard.consumedFallbackIdsSnapshot(), "v6 noFallbackWrite accessibility_denied returns clipboard=false and real consumed_fallback_ids")
+    }
+    try assertPG(promptCallsNoFb == 0 && !promptedNoFb && dpPb.changeCount == deniedCc && dpPb.string(forType: .string) == "untouched_before_denied", "v6 noFallbackWrite accessibility_denied performs zero clipboard writes and zero authorization prompts")
+
+    // 2) Contrast: direct paste (noFallbackWrite=false) under accessibility_denied writes persistent fallback & prompts once
+    var promptedDirect = false
+    var promptCallsDirect = 0
+    let deniedDirectPayload = checkPastePostEventAccessPreflight(
+        seqId: 78,
+        pasteText: "direct_fallback_text",
+        noFallbackWrite: false,
+        pasteboardGuard: dpGuard,
+        canMonitorPasteShortcut: true,
+        pasteShortcutSeq: 12,
+        preflightPostEventAccess: { false },
+        hasListenEventAccess: { true },
+        postAccessPrompted: &promptedDirect,
+        requestPostEventAccess: { promptCallsDirect += 1 }
+    )
+    try assertPG(deniedDirectPayload != nil, "v6 direct accessibility_denied preflight returns fallback payload")
+    if let p = deniedDirectPayload {
+        try assertPG((p["ok"] as? Bool) == true && (p["posted"] as? Bool) == false && (p["clipboard"] as? Bool) == true && (p["reason"] as? String) == "accessibility_denied" && (p["clipboard_seq"] as? Int) != nil && (p["paste_shortcut_seq"] as? Int) == 12 && (p["consumed_fallback_ids"] as? [Int]) == dpGuard.consumedFallbackIdsSnapshot(), "v6 direct accessibility_denied writes fallback with clipboard_seq, paste_shortcut_seq, and consumed_fallback_ids")
+    }
+    try assertPG(promptCallsDirect == 1 && promptedDirect && dpPb.string(forType: .string) == "direct_fallback_text", "v6 direct accessibility_denied prompts once and writes persistent fallback")
 
     return checks
 }

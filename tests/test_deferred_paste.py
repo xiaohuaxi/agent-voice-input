@@ -5415,40 +5415,115 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             self.assertNotIn("a1b2c3d4e5f6", joined)
             self.assertEqual(probe_calls, [])
 
+            # 1b) P2-1: macos_clipboard strictly requires origin_sid == sid > 0 (rejects 0 and wrong generation)
+            logs.clear()
+            self.assertFalse(
+                mb.enqueue(
+                    origin_win=orig, text="t", seq_id=120, fallback_id=100, shim_instance_id=1,
+                    origin_shim_instance_id=0, timeout_sec=60,
+                    desktop_session_anchor=anchor, same_window_verifier=ver,
+                )
+            )
+            self.assertFalse(
+                mb.enqueue(
+                    origin_win=orig, text="t", seq_id=121, fallback_id=100, shim_instance_id=1,
+                    origin_shim_instance_id=2, timeout_sec=60,
+                    desktop_session_anchor=anchor, same_window_verifier=ver,
+                )
+            )
+            self.assertEqual(
+                logs,
+                [
+                    "deferred_paste skipped (seq=120, reason=origin_shim_changed, origin_shim=0, outcome_shim=1)",
+                    "deferred_paste skipped (seq=121, reason=origin_shim_changed, origin_shim=2, outcome_shim=1)",
+                ],
+            )
+            self.assertEqual(probe_calls, [])
+
             # 2) Already back in Grok Bot -> rejected with reason=same_window & zero AXTitle probe
             logs.clear()
             probe_state.update({"bundle_id": "com.anysphere.sand", "hwnd": 200874, "app_pid": 47344, "app_instances": 1})
             self.assertFalse(
                 mb.enqueue(
-                    origin_win=orig, text="t", seq_id=13, fallback_id=100, shim_instance_id=1, timeout_sec=60,
+                    origin_win=orig, text="t", seq_id=13, fallback_id=100, shim_instance_id=1,
+                    origin_shim_instance_id=1, timeout_sec=60,
                     desktop_session_anchor=anchor, same_window_verifier=ver,
                 )
             )
             self.assertEqual(logs, ["deferred_paste skipped (seq=13, reason=same_window)"])
             self.assertEqual(probe_calls[-1]["want_title_for_hwnds"], ())
 
-            # 3) force_same_slot=True when exact slot already vanished & user is back in Grok Bot -> rejected (no zombie same-window slot!)
+            # 2b) P1-3: Unknown foreground or same-app/same-PID with hwnd=0 MUST NOT count as away!
             logs.clear()
+            probe_state.update({"bundle_id": "", "hwnd": 0, "app_pid": 0, "app_instances": 0})
             self.assertFalse(
                 mb.enqueue(
-                    origin_win=orig, text="t", seq_id=14, fallback_id=101, shim_instance_id=1, timeout_sec=60,
+                    origin_win=orig, text="t", seq_id=130, fallback_id=100, shim_instance_id=1,
+                    origin_shim_instance_id=1, timeout_sec=60,
+                    desktop_session_anchor=anchor, same_window_verifier=ver,
+                )
+            )
+            probe_state.update({"bundle_id": "com.anysphere.sand", "hwnd": 0, "app_pid": 47344, "app_instances": 1})
+            self.assertFalse(
+                mb.enqueue(
+                    origin_win=orig, text="t", seq_id=131, fallback_id=100, shim_instance_id=1,
+                    origin_shim_instance_id=1, timeout_sec=60,
+                    desktop_session_anchor=anchor, same_window_verifier=ver,
+                )
+            )
+            self.assertEqual(
+                logs,
+                [
+                    "deferred_paste skipped (seq=130, reason=fg_probe_failed)",
+                    "deferred_paste skipped (seq=131, reason=fg_probe_failed)",
+                ],
+            )
+
+            # 3) force_same_slot=True when exact slot already vanished & user is back in Grok Bot -> rejected (no zombie same-window slot!)
+            logs.clear()
+            probe_state.update({"bundle_id": "com.anysphere.sand", "hwnd": 200874, "app_pid": 47344, "app_instances": 1})
+            self.assertFalse(
+                mb.enqueue(
+                    origin_win=orig, text="t", seq_id=14, fallback_id=101, shim_instance_id=1,
+                    origin_shim_instance_id=1, timeout_sec=60,
                     force_same_slot=True, desktop_session_anchor=anchor, same_window_verifier=ver,
                 )
             )
             self.assertEqual(logs, ["deferred_paste skipped (seq=14, reason=same_window)"])
 
-            # 4) Away in Ghostty -> arms cleanly with target=GrokBot, mode=away, zero title_hwnds
+            # 4) Away in another app with hwnd=0 (by design on cross-app probes) -> arms cleanly with target=GrokBot, mode=away, zero title_hwnds
             logs.clear()
             probe_calls.clear()
-            probe_state.update({"bundle_id": "com.mitchellh.ghostty", "hwnd": 101, "app_pid": 999, "app_instances": 1})
+            probe_state.update({"bundle_id": "com.mitchellh.ghostty", "hwnd": 0, "app_pid": 999, "app_instances": 1})
             self.assertTrue(
                 mb.enqueue(
-                    origin_win=orig, text="msg1", seq_id=15, fallback_id=102, shim_instance_id=1, timeout_sec=60,
+                    origin_win=orig, text="msg1", seq_id=15, fallback_id=102, shim_instance_id=1,
+                    origin_shim_instance_id=1, timeout_sec=60,
                     desktop_session_anchor=anchor, same_window_verifier=ver,
                 )
             )
             self.assertEqual(logs, ["deferred_paste armed (seq=15, target=GrokBot, timeout_sec=60, mode=away)"])
             self.assertEqual(probe_calls[0]["want_title_for_hwnds"], ())
+
+            # 4b) Away via different positive PID (bundleless process) or same-app different positive hwnd -> arms cleanly
+            orig_w2 = self._grok_win(hwnd=200875)
+            probe_state.update({"bundle_id": "", "hwnd": 0, "app_pid": 55555, "app_instances": 0})
+            self.assertTrue(
+                mb.enqueue(
+                    origin_win=orig_w2, text="msg_diff_pid", seq_id=151, fallback_id=151, shim_instance_id=1,
+                    origin_shim_instance_id=1, timeout_sec=60,
+                    desktop_session_anchor=anchor, same_window_verifier=ver,
+                )
+            )
+            orig_w3 = self._grok_win(hwnd=200876)
+            probe_state.update({"bundle_id": "com.anysphere.sand", "hwnd": 200999, "app_pid": 47344, "app_instances": 1})
+            self.assertTrue(
+                mb.enqueue(
+                    origin_win=orig_w3, text="msg_diff_hwnd", seq_id=152, fallback_id=152, shim_instance_id=1,
+                    origin_shim_instance_id=1, timeout_sec=60,
+                    desktop_session_anchor=anchor, same_window_verifier=ver,
+                )
+            )
 
             # 5) force_same_slot=True with live exact slot appends without extra probe; different session B stays isolated
             key_a = mb.resolve_target_key(orig, desktop_session_anchor=anchor)
@@ -5458,24 +5533,35 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             before_n = len(probe_calls)
             self.assertTrue(
                 mb.enqueue(
-                    origin_win=orig, text="msg2", seq_id=16, fallback_id=103, shim_instance_id=1, timeout_sec=60,
+                    origin_win=orig, text="msg2", seq_id=16, fallback_id=103, shim_instance_id=1,
+                    origin_shim_instance_id=1, timeout_sec=60,
                     force_same_slot=True, desktop_session_anchor=anchor, same_window_verifier=ver,
                 )
             )
             self.assertEqual(len(probe_calls), before_n)
-            self.assertEqual(mb.pending_count(), 2)
+            self.assertEqual(mb.pending_count(), 4)
         finally:
             mb.close()
 
     def test_mouse_activity_retry_2_5s_pacing_session_conflict_whole_slot_and_backoff(self) -> None:
-        # Part 1: mouse_down_count quiet check + 2.5s clipboard busy pacing for 2 queued items in same Grok Bot slot
+        # Part 1: mouse_down_count quiet check + exact 2.5s clipboard busy pacing (blocked at 2.49s, delivers at 2.50s+)
         mono = {"t": 100.0}
         busy_until = {"t": 0.0}
         probe_state = {"in_grok": False, "mouse": 40, "bump_mouse_once": True}
         deliver_calls: list[dict[str, Any]] = []
         done_two = threading.Event()
         first_pasted = threading.Event()
+        seen_at_249 = threading.Event()
+        at_249_checks = {"n": 0}
         logs_1: list[str] = []
+
+        def _clock_1() -> float:
+            t = mono["t"]
+            if t == 102.49:
+                at_249_checks["n"] += 1
+                if at_249_checks["n"] >= 3:
+                    seen_at_249.set()
+            return t
 
         def _probe_1(_sid: int, **_kw: Any) -> DeferredProbeResult:
             if not probe_state["in_grok"]:
@@ -5510,7 +5596,7 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             clipboard_busy_until_fn=lambda: busy_until["t"],
             on_pasted_locked=_on_pasted_locked_1,
             log_fn=logs_1.append,
-            clock_fn=lambda: mono["t"],
+            clock_fn=_clock_1,
             poll_interval_sec=0.01,
             settle_sec=0.0,
         )
@@ -5518,23 +5604,115 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             orig = self._grok_win()
             anchor = ("grokbot", "a1b2c3d4e5f6", self._UUID_A)
             ver = lambda _w, **_kw: True
-            self.assertTrue(mb1.enqueue(origin_win=orig, text="first", seq_id=1, fallback_id=201, shim_instance_id=1, timeout_sec=60, desktop_session_anchor=anchor, same_window_verifier=ver))
-            self.assertTrue(mb1.enqueue(origin_win=orig, text="second", seq_id=2, fallback_id=202, shim_instance_id=1, timeout_sec=60, force_same_slot=True, desktop_session_anchor=anchor, same_window_verifier=ver))
+            self.assertTrue(mb1.enqueue(origin_win=orig, text="first", seq_id=1, fallback_id=201, shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60, desktop_session_anchor=anchor, same_window_verifier=ver))
+            self.assertTrue(mb1.enqueue(origin_win=orig, text="second", seq_id=2, fallback_id=202, shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60, force_same_slot=True, desktop_session_anchor=anchor, same_window_verifier=ver))
             probe_state["in_grok"] = True
             mb1.wake()
             self.assertTrue(first_pasted.wait(timeout=3.0))
-            # While within 2.5s busy window, item 2 must NOT deliver yet
             self.assertEqual(len(deliver_calls), 1)
             self.assertEqual(deliver_calls[0]["expected_mouse_down_count"], 41)
             self.assertEqual(deliver_calls[0]["desktop_session_anchor"], anchor)
             self.assertIs(deliver_calls[0]["same_window_verifier"], ver)
-            # Advance fake clock past 2.5s restore window -> item 2 delivers
-            mono["t"] = 102.6
+            # At 2.49s (10ms before 2.50s busy boundary), item 2 MUST still NOT deliver
+            mono["t"] = 102.49
+            mb1.wake()
+            self.assertTrue(seen_at_249.wait(timeout=3.0))
+            self.assertFalse(done_two.is_set())
+            self.assertEqual(len(deliver_calls), 1)
+            # At 2.50s exact boundary, item 2 delivers
+            mono["t"] = 102.50
             mb1.wake()
             self.assertTrue(done_two.wait(timeout=3.0))
             self.assertEqual([c["text"] for c in deliver_calls], ["first", "second"])
         finally:
             mb1.close()
+
+        # Part 1b (P1-4): Busy window updated in the gap right before acquiring _deliver_lock MUST defer without calling deliver_fn
+        mono_race = {"t": 300.0}
+        busy_race = {"t": 0.0}
+        race_in_grok = {"v": False}
+        race_injected = threading.Event()
+        race_seen_249 = threading.Event()
+        race_249_n = {"n": 0}
+        race_delivered = threading.Event()
+        race_deliver_calls: list[str] = []
+
+        class _RaceInjectLock:
+            def __init__(self) -> None:
+                self._raw = threading.Lock()
+                self._injected = False
+
+            def acquire(self, blocking: bool = True) -> bool:
+                ok = self._raw.acquire(blocking=blocking)
+                if ok and not self._injected:
+                    self._injected = True
+                    # Simulate another clipboard delivery completing just before we acquired _deliver_lock
+                    busy_race["t"] = mono_race["t"] + 2.5
+                    race_injected.set()
+                return ok
+
+            def release(self) -> None:
+                self._raw.release()
+
+        race_lock = _RaceInjectLock()
+
+        def _clock_race() -> float:
+            t = mono_race["t"]
+            if t == 302.49:
+                race_249_n["n"] += 1
+                if race_249_n["n"] >= 3:
+                    race_seen_249.set()
+            return t
+
+        def _probe_race(_sid: int, **_kw: Any) -> DeferredProbeResult:
+            if not race_in_grok["v"]:
+                return DeferredProbeResult(bundle_id="com.apple.Safari", hwnd=0, app_pid=55, app_instances=0, key_down_count=1, mouse_down_count=1, key_count_available=True)
+            return DeferredProbeResult(bundle_id="com.anysphere.sand", hwnd=200874, app_pid=47344, app_instances=1, key_down_count=1, mouse_down_count=1, key_count_available=True)
+
+        def _deliver_race(txt: str, _win: ForegroundWindow, **_kw: Any) -> tuple[str, bool]:
+            race_deliver_calls.append(txt)
+            race_delivered.set()
+            return "pasted", True
+
+        mb_race = PendingDeliveryMailbox(
+            platform_kind="macos",
+            deliver_lock=race_lock,  # type: ignore[arg-type]
+            probe_fn=_probe_race,
+            deliver_fn=_deliver_race,
+            root_cancel_token=CancelToken(),
+            clipboard_busy_until_fn=lambda: busy_race["t"],
+            clock_fn=_clock_race,
+            poll_interval_sec=0.01,
+            settle_sec=0.0,
+        )
+        try:
+            orig = self._grok_win()
+            anchor = ("grokbot", "a1b2c3d4e5f6", self._UUID_A)
+            self.assertTrue(
+                mb_race.enqueue(
+                    origin_win=orig, text="after_busy_race", seq_id=101, fallback_id=501,
+                    shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60,
+                    desktop_session_anchor=anchor, same_window_verifier=lambda _w: True,
+                )
+            )
+            race_in_grok["v"] = True
+            mb_race.wake()
+            self.assertTrue(race_injected.wait(timeout=3.0))
+            # Post-lock check MUST release _deliver_lock and NOT invoke deliver_fn at 2.49s
+            mono_race["t"] = 302.49
+            mb_race.wake()
+            self.assertTrue(race_seen_249.wait(timeout=3.0))
+            self.assertEqual(race_deliver_calls, [])
+            # Verify lock was not leaked
+            self.assertTrue(race_lock._raw.acquire(blocking=False))
+            race_lock._raw.release()
+            # At 2.50s, delivery proceeds cleanly
+            mono_race["t"] = 302.50
+            mb_race.wake()
+            self.assertTrue(race_delivered.wait(timeout=3.0))
+            self.assertEqual(race_deliver_calls, ["after_busy_race"])
+        finally:
+            mb_race.close()
 
         # Part 2: session_conflict permanently revokes ENTIRE Grok Bot slot (only_key) without touching unrelated Ghostty slot
         logs_2: list[str] = []
@@ -5572,8 +5750,8 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             ver = lambda _w, **_kw: False
             gh = _ghostty_win()
             self.assertTrue(mb2.enqueue(origin_win=gh, text="keep_gh", seq_id=20, fallback_id=300, shim_instance_id=1, timeout_sec=60))
-            self.assertTrue(mb2.enqueue(origin_win=orig, text="gb1", seq_id=21, fallback_id=301, shim_instance_id=1, timeout_sec=60, desktop_session_anchor=anchor, same_window_verifier=ver))
-            self.assertTrue(mb2.enqueue(origin_win=orig, text="gb2", seq_id=22, fallback_id=302, shim_instance_id=1, timeout_sec=60, force_same_slot=True, desktop_session_anchor=anchor, same_window_verifier=ver))
+            self.assertTrue(mb2.enqueue(origin_win=orig, text="gb1", seq_id=21, fallback_id=301, shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60, desktop_session_anchor=anchor, same_window_verifier=ver))
+            self.assertTrue(mb2.enqueue(origin_win=orig, text="gb2", seq_id=22, fallback_id=302, shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60, force_same_slot=True, desktop_session_anchor=anchor, same_window_verifier=ver))
             phase2["in_grok"] = True
             mb2.wake()
             self.assertTrue(disarmed_all.wait(timeout=3.0))
@@ -5585,27 +5763,39 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
         finally:
             mb2.close()
 
-        # Part 3: unrestorable_snapshot -> 5s retry_backoff on mac_slots_snap; leaving Grok Bot clears backoff immediately
+        # Part 3: unrestorable_snapshot -> 5s retry_backoff on mac_slots_snap:
+        # (a) staying in Grok Bot during 5s cooldown does NOT re-call deliver_fn, and full 5s auto-retries;
+        # (b) leaving Grok Bot clears backoff immediately without waiting 5s.
         mono3 = {"t": 200.0}
-        phase3 = {"where": "away", "deliver_n": 0, "fail_once": True, "away_after_backoff": 0}
+        phase3 = {"where": "away", "deliver_n": 0, "fail_remaining": 2, "probes_at_20499": 0, "away_after_backoff": 0}
         first_backoff = threading.Event()
+        second_backoff = threading.Event()
+        seen_cooldown_stay = threading.Event()
         second_pasted = threading.Event()
+        third_pasted = threading.Event()
         left_processed = threading.Event()
         logs_3: list[str] = []
 
         def _probe_3(_sid: int, **_kw: Any) -> DeferredProbeResult:
             if phase3["where"] == "away":
-                if first_backoff.is_set():
+                if second_backoff.is_set():
                     phase3["away_after_backoff"] += 1
                     if phase3["away_after_backoff"] >= 2:
                         left_processed.set()
                 return DeferredProbeResult(bundle_id="com.apple.Safari", hwnd=999, app_pid=55, app_instances=0, key_down_count=1, mouse_down_count=1, key_count_available=True)
+            if first_backoff.is_set() and mono3["t"] == 204.99:
+                phase3["probes_at_20499"] += 1
+                if phase3["probes_at_20499"] >= 3:
+                    seen_cooldown_stay.set()
             return DeferredProbeResult(bundle_id="com.anysphere.sand", hwnd=200874, app_pid=47344, app_instances=1, key_down_count=1, mouse_down_count=1, key_count_available=True)
 
-        def _deliver_3(_txt: str, _win: ForegroundWindow, *, on_detail=None, **_kw: Any) -> tuple[str, bool]:
+        def _deliver_3(txt: str, _win: ForegroundWindow, *, on_detail=None, **_kw: Any) -> tuple[str, bool]:
             phase3["deliver_n"] += 1
-            if phase3["fail_once"]:
-                phase3["fail_once"] = False
+            if txt == "stay_cooldown" and phase3["deliver_n"] == 1:
+                if on_detail:
+                    on_detail("unrestorable_snapshot")
+                return "retry_backoff", False
+            if txt == "leave_clears" and phase3["deliver_n"] == 3:
                 if on_detail:
                     on_detail("unrestorable_snapshot")
                 return "retry_backoff", False
@@ -5613,10 +5803,14 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
 
         def _log_3(msg: str) -> None:
             logs_3.append(msg)
-            if "detail=unrestorable_snapshot" in msg:
+            if "seq=30" in msg and "detail=unrestorable_snapshot" in msg:
                 first_backoff.set()
-            if "deferred_paste delivered" in msg:
+            if "seq=30" in msg and "deferred_paste delivered" in msg:
                 second_pasted.set()
+            if "seq=31" in msg and "detail=unrestorable_snapshot" in msg:
+                second_backoff.set()
+            if "seq=31" in msg and "deferred_paste delivered" in msg:
+                third_pasted.set()
 
         mb3 = PendingDeliveryMailbox(
             platform_kind="macos",
@@ -5635,13 +5829,31 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             anchor = ("grokbot", "a1b2c3d4e5f6", self._UUID_A)
             key = macos_deferred_target_key(orig, desktop_session_anchor=anchor)
             assert key is not None
-            self.assertTrue(mb3.enqueue(origin_win=orig, text="secret_retry", seq_id=30, fallback_id=401, shim_instance_id=1, timeout_sec=60, desktop_session_anchor=anchor, same_window_verifier=lambda _w: True))
+            self.assertTrue(mb3.enqueue(origin_win=orig, text="stay_cooldown", seq_id=30, fallback_id=401, shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60, desktop_session_anchor=anchor, same_window_verifier=lambda _w: True))
             phase3["where"] = "grok"
             mb3.wake()
             self.assertTrue(first_backoff.wait(timeout=3.0))
             with mb3._dp_lock:
                 self.assertAlmostEqual(mb3._slots[key].backoff_until, 205.0, places=3)
-            # Leaving Grok Bot clears backoff_until without waiting 5s!
+            # (a) Staying in Grok Bot at t=204.99 MUST NOT re-invoke deliver_fn
+            mono3["t"] = 204.99
+            mb3.wake()
+            self.assertTrue(seen_cooldown_stay.wait(timeout=3.0))
+            self.assertEqual(phase3["deliver_n"], 1)
+            # Reaching t=205.00 while STILL in Grok Bot automatically retries & delivers
+            mono3["t"] = 205.00
+            mb3.wake()
+            self.assertTrue(second_pasted.wait(timeout=3.0))
+            self.assertEqual(phase3["deliver_n"], 2)
+
+            # (b) Second item hits backoff -> leaving Grok Bot clears backoff immediately without waiting 5s!
+            phase3["where"] = "away"
+            self.assertTrue(mb3.enqueue(origin_win=orig, text="leave_clears", seq_id=31, fallback_id=402, shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60, desktop_session_anchor=anchor, same_window_verifier=lambda _w: True))
+            phase3["where"] = "grok"
+            mb3.wake()
+            self.assertTrue(second_backoff.wait(timeout=3.0))
+            with mb3._dp_lock:
+                self.assertAlmostEqual(mb3._slots[key].backoff_until, 210.0, places=3)
             phase3["where"] = "away"
             mb3.wake()
             self.assertTrue(left_processed.wait(timeout=3.0))
@@ -5649,10 +5861,218 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
                 self.assertEqual(mb3._slots[key].backoff_until, 0.0)
             phase3["where"] = "grok"
             mb3.wake()
-            self.assertTrue(second_pasted.wait(timeout=3.0))
-            self.assertEqual(phase3["deliver_n"], 2)
+            self.assertTrue(third_pasted.wait(timeout=3.0))
+            self.assertEqual(phase3["deliver_n"], 4)
         finally:
             mb3.close()
+
+    def test_p0_1_terminal_channels_keep_single_item_session_conflict_semantics(self) -> None:
+        # Regression (Astra P0-1 + Neon P1-1): Ghostty & tmux slots MUST NOT whole-slot revoke on session_conflict;
+        # after head item aborts with transient session_conflict, 2nd item in the same slot stays queued and delivers
+        # once the session recovers (including 8-hex -> UUIDv4 compatible slot rekey).
+        uuid_full = "11223344-5566-4777-8888-999900001111"
+        for label, make_wins, target_bundle, target_hwnd in (
+            (
+                "ghostty",
+                lambda: (
+                    _ghostty_win(hwnd=101, title="claude [#11223344]", surface_id="surf-1"),
+                    _ghostty_win(hwnd=101, title=f"claude [#{uuid_full}]", surface_id="surf-1"),
+                ),
+                "com.mitchellh.ghostty",
+                101,
+            ),
+            (
+                "tmux",
+                lambda: (
+                    _terminal_tmux_win(hwnd=202, title="claude [#11223344]", tmux_socket="/tmp/tmux-1000/default", tmux_pane="%1"),
+                    _terminal_tmux_win(hwnd=202, title=f"claude [#{uuid_full}]", tmux_socket="/tmp/tmux-1000/default", tmux_pane="%1"),
+                ),
+                "com.apple.Terminal",
+                202,
+            ),
+        ):
+            with self.subTest(channel=label):
+                win1, win2 = make_wins()
+                phase = {"returned": False, "first_conflict_done": False}
+                first_done = threading.Event()
+                second_pasted = threading.Event()
+                delivered: list[str] = []
+                logs: list[str] = []
+
+                def _probe(_sid: int, _b=target_bundle, _h=target_hwnd, _ph=phase, **_kw: Any) -> DeferredProbeResult:
+                    if not _ph["returned"]:
+                        return DeferredProbeResult(bundle_id="com.apple.Safari", hwnd=999, app_pid=55, app_instances=0, key_down_count=1, key_count_available=True)
+                    return DeferredProbeResult(bundle_id=_b, hwnd=_h, app_pid=88, app_instances=1, title=f"claude [#{uuid_full}]", key_down_count=1, key_count_available=True)
+
+                def _deliver(txt: str, _win: ForegroundWindow, *, on_detail=None, _ph=phase, _d=delivered, _fd=first_done, _sp=second_pasted, **_kw: Any) -> tuple[str, bool]:
+                    if not _ph["first_conflict_done"]:
+                        _ph["first_conflict_done"] = True
+                        if on_detail:
+                            on_detail("session_conflict")
+                        _fd.set()
+                        return "aborted", False
+                    _d.append(txt)
+                    _sp.set()
+                    return "pasted", False
+
+                mb = PendingDeliveryMailbox(
+                    platform_kind="macos",
+                    deliver_lock=threading.Lock(),
+                    probe_fn=_probe,
+                    deliver_fn=_deliver,
+                    root_cancel_token=CancelToken(),
+                    log_fn=logs.append,
+                    poll_interval_sec=0.01,
+                    settle_sec=0.0,
+                )
+                try:
+                    self.assertTrue(mb.enqueue(origin_win=win1, text="term_first", seq_id=1, fallback_id=101, shim_instance_id=1, timeout_sec=60))
+                    self.assertTrue(mb.enqueue(origin_win=win2, text="term_second", seq_id=2, fallback_id=102, shim_instance_id=1, force_same_slot=True, timeout_sec=60))
+                    self.assertEqual(mb.pending_count(), 2)
+                    phase["returned"] = True
+                    mb.wake()
+                    self.assertTrue(first_done.wait(timeout=3.0))
+                    self.assertTrue(second_pasted.wait(timeout=3.0))
+                    self.assertEqual(delivered, ["term_second"])
+                    self.assertEqual(mb.pending_count(), 0)
+                    self.assertNotIn("deferred_paste disarmed (seq=2, reason=session_conflict)", logs)
+                finally:
+                    mb.close()
+
+    def test_p1_2_macos_clipboard_whole_slot_revoke_concurrent_enqueue_and_head_cancel(self) -> None:
+        orig = self._grok_win()
+        anchor = ("grokbot", "a1b2c3d4e5f6", self._UUID_A)
+        ver = lambda _w, **_kw: True
+
+        # Scenario A: Concurrent utterance waiting on _deliver_lock (like daemon._deliver_for_utterance)
+        # MUST observe seq=1 & seq=2 ALREADY revoked BEFORE _deliver_lock is released, so new seq=3 survives intact!
+        deliver_lock = threading.Lock()
+        phase_a = {"in_grok": False}
+        in_deliver = threading.Event()
+        release_deliver = threading.Event()
+        logs_a: list[str] = []
+
+        def _probe_a(_sid: int, **_kw: Any) -> DeferredProbeResult:
+            if not phase_a["in_grok"]:
+                return DeferredProbeResult(bundle_id="com.apple.Safari", hwnd=0, app_pid=55, app_instances=0, key_down_count=1, mouse_down_count=1, key_count_available=True)
+            return DeferredProbeResult(bundle_id="com.anysphere.sand", hwnd=200874, app_pid=47344, app_instances=1, key_down_count=1, mouse_down_count=1, key_count_available=True)
+
+        def _deliver_a(txt: str, _win: ForegroundWindow, *, on_detail=None, **_kw: Any) -> tuple[str, bool]:
+            if txt == "old1":
+                in_deliver.set()
+                release_deliver.wait(timeout=3.0)
+                if on_detail:
+                    on_detail("session_conflict")
+                return "aborted", False
+            return "pasted", True
+
+        mb_a = PendingDeliveryMailbox(
+            platform_kind="macos",
+            deliver_lock=deliver_lock,
+            probe_fn=_probe_a,
+            deliver_fn=_deliver_a,
+            root_cancel_token=CancelToken(),
+            log_fn=logs_a.append,
+            poll_interval_sec=0.01,
+            settle_sec=0.0,
+        )
+        try:
+            self.assertTrue(mb_a.enqueue(origin_win=orig, text="old1", seq_id=1, fallback_id=101, shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60, desktop_session_anchor=anchor, same_window_verifier=ver))
+            self.assertTrue(mb_a.enqueue(origin_win=orig, text="old2", seq_id=2, fallback_id=102, shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60, force_same_slot=True, desktop_session_anchor=anchor, same_window_verifier=ver))
+            phase_a["in_grok"] = True
+            mb_a.wake()
+            self.assertTrue(in_deliver.wait(timeout=3.0))
+
+            # Spawn concurrent utterance thread blocked on deliver_lock (mirroring daemon._deliver_for_utterance)
+            key = macos_deferred_target_key(orig, desktop_session_anchor=anchor)
+            assert key is not None
+            concurrent_obs: dict[str, Any] = {}
+            t_entered = threading.Event()
+
+            def _concurrent_new_utterance() -> None:
+                t_entered.set()
+                with deliver_lock:
+                    # Must ALREADY see old slot cleared before lock release!
+                    concurrent_obs["had_live_before"] = mb_a.has_live_items(key)
+                    phase_a["in_grok"] = False
+                    concurrent_obs["enqueued"] = mb_a.enqueue(
+                        origin_win=orig, text="fresh3", seq_id=3, fallback_id=103,
+                        shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60,
+                        desktop_session_anchor=anchor, same_window_verifier=ver,
+                    )
+
+            th = threading.Thread(target=_concurrent_new_utterance, daemon=True)
+            th.start()
+            self.assertTrue(t_entered.wait(timeout=2.0))
+            release_deliver.set()
+            th.join(timeout=3.0)
+            self.assertFalse(th.is_alive())
+            self.assertFalse(concurrent_obs["had_live_before"])
+            self.assertTrue(concurrent_obs["enqueued"])
+            # New seq=3 MUST remain armed and untouched by old1's conflict!
+            self.assertEqual(mb_a.pending_count(), 1)
+            self.assertTrue(mb_a.has_live_items(key))
+            self.assertNotIn("deferred_paste disarmed (seq=3, reason=session_conflict)", logs_a)
+            self.assertIn("deferred_paste disarmed (seq=2, reason=session_conflict)", logs_a)
+        finally:
+            release_deliver.set()
+            mb_a.close()
+
+        # Scenario B: Head-only cancel (cancel_matching / consumed fallback) during verification that
+        # returns confirmed session_conflict or multi_instance MUST STILL revoke stale tail item seq=2!
+        for detail_code, cancel_kind in (("session_conflict", "manual"), ("multi_instance", "consumed")):
+            with self.subTest(detail=detail_code, cancel=cancel_kind):
+                phase_b = {"in_grok": False}
+                in_del_b = threading.Event()
+                rel_del_b = threading.Event()
+                tail_disarmed = threading.Event()
+                logs_b: list[str] = []
+
+                def _probe_b(_sid: int, _pb=phase_b, **_kw: Any) -> DeferredProbeResult:
+                    if not _pb["in_grok"]:
+                        return DeferredProbeResult(bundle_id="com.apple.Safari", hwnd=0, app_pid=55, app_instances=0, key_down_count=1, mouse_down_count=1, key_count_available=True)
+                    return DeferredProbeResult(bundle_id="com.anysphere.sand", hwnd=200874, app_pid=47344, app_instances=1, key_down_count=1, mouse_down_count=1, key_count_available=True)
+
+                def _deliver_b(_txt: str, _win: ForegroundWindow, *, on_detail=None, _id=in_del_b, _rd=rel_del_b, _dc=detail_code, **_kw: Any) -> tuple[str, bool]:
+                    _id.set()
+                    _rd.wait(timeout=3.0)
+                    if on_detail:
+                        on_detail(_dc)
+                    return "aborted", False
+
+                def _log_b(msg: str, _lb=logs_b, _td=tail_disarmed, _dc=detail_code) -> None:
+                    _lb.append(msg)
+                    if f"seq=2, reason={_dc}" in msg:
+                        _td.set()
+
+                mb_b = PendingDeliveryMailbox(
+                    platform_kind="macos",
+                    deliver_lock=threading.Lock(),
+                    probe_fn=_probe_b,
+                    deliver_fn=_deliver_b,
+                    root_cancel_token=CancelToken(),
+                    log_fn=_log_b,
+                    poll_interval_sec=0.01,
+                    settle_sec=0.0,
+                )
+                try:
+                    self.assertTrue(mb_b.enqueue(origin_win=orig, text="head1", seq_id=1, fallback_id=201, shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60, desktop_session_anchor=anchor, same_window_verifier=ver))
+                    self.assertTrue(mb_b.enqueue(origin_win=orig, text="tail2", seq_id=2, fallback_id=202, shim_instance_id=1, origin_shim_instance_id=1, timeout_sec=60, force_same_slot=True, desktop_session_anchor=anchor, same_window_verifier=ver))
+                    phase_b["in_grok"] = True
+                    mb_b.wake()
+                    self.assertTrue(in_del_b.wait(timeout=3.0))
+                    # Cancel ONLY head item seq=1 while verification is in flight
+                    if cancel_kind == "manual":
+                        self.assertTrue(mb_b.cancel_matching(seq_id=1))
+                    else:
+                        mb_b.note_consumed_fallback_ids((201,), shim_instance_id=1)
+                    rel_del_b.set()
+                    self.assertTrue(tail_disarmed.wait(timeout=3.0))
+                    self.assertEqual(mb_b.pending_count(), 0)
+                    self.assertIn(f"deferred_paste disarmed (seq=2, reason={detail_code})", logs_b)
+                finally:
+                    rel_del_b.set()
+                    mb_b.close()
 
     def test_daemon_unarmed_hud_copy_and_sparse_diag_deferred_armed(self) -> None:
         from agent_voice_input.control_ipc import read_diag_history

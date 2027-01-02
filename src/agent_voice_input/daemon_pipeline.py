@@ -1699,31 +1699,30 @@ def _make_desktop_same_window_verifier(
                     return False
                 if f"{cur_rk}:{cur_rsid.lower()}" != claude_route_id:
                     return False
-            try:
-                if deadline is not None:
-                    re_match = resolve_claude_desktop_session_by_title(
-                        cur_title,
-                        page_url=cur_page_url,
-                        home=tracker.home,
-                        env=env,
-                        deadline=deadline,
-                    )
-                else:
-                    re_match = resolve_claude_desktop_session_by_title(
-                        cur_title, page_url=cur_page_url, home=tracker.home, env=env
-                    )
-            except Exception:
-                return False
+            if deadline is not None:
+                re_match = resolve_claude_desktop_session_by_title(
+                    cur_title,
+                    page_url=cur_page_url,
+                    home=tracker.home,
+                    env=env,
+                    deadline=deadline,
+                )
+            else:
+                re_match = resolve_claude_desktop_session_by_title(
+                    cur_title, page_url=cur_page_url, home=tracker.home, env=env
+                )
             if deadline is not None and time.monotonic() >= deadline:
                 return False
             return bool(re_match is not None and re_match.session_id == bound_sid)
         if kind in ("grokbot", "grokbot_unselected"):
-            try:
+            if getattr(read_grokbot_selection, "_supports_raise_on_error", False) is True:
+                cur_sel = read_grokbot_selection(
+                    home=tracker.home, env=env, deadline=deadline, raise_on_error=True
+                )
+            else:
                 cur_sel = read_grokbot_selection(
                     home=tracker.home, env=env, deadline=deadline
                 )
-            except Exception:
-                return False
             if deadline is not None and time.monotonic() >= deadline:
                 return False
             if kind == "grokbot_unselected":
@@ -1735,27 +1734,24 @@ def _make_desktop_same_window_verifier(
             return cur_sel.agent_id.lower() == bound_sid.lower()
         if cur_title == orig_title:
             return True
-        try:
-            if kind == "codex":
-                if deadline is not None:
-                    re_match = resolve_codex_desktop_session_by_title(
-                        cur_title, home=tracker.home, env=env, deadline=deadline
-                    )
-                else:
-                    re_match = resolve_codex_desktop_session_by_title(
-                        cur_title, home=tracker.home, env=env
-                    )
+        if kind == "codex":
+            if deadline is not None:
+                re_match = resolve_codex_desktop_session_by_title(
+                    cur_title, home=tracker.home, env=env, deadline=deadline
+                )
             else:
-                if deadline is not None:
-                    re_match = resolve_antigravity_ide_session_by_title(
-                        cur_title, home=tracker.home, env=env, deadline=deadline
-                    )
-                else:
-                    re_match = resolve_antigravity_ide_session_by_title(
-                        cur_title, home=tracker.home, env=env
-                    )
-        except Exception:
-            return False
+                re_match = resolve_codex_desktop_session_by_title(
+                    cur_title, home=tracker.home, env=env
+                )
+        else:
+            if deadline is not None:
+                re_match = resolve_antigravity_ide_session_by_title(
+                    cur_title, home=tracker.home, env=env, deadline=deadline
+                )
+            else:
+                re_match = resolve_antigravity_ide_session_by_title(
+                    cur_title, home=tracker.home, env=env
+                )
         if deadline is not None and time.monotonic() >= deadline:
             return False
         return bool(re_match is not None and re_match.session_id == bound_sid)

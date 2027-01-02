@@ -5693,21 +5693,9 @@ class MacOSPlatform(JsonlShimMixin):
         def _verify_same_window_ex(
             cur_fg: ForegroundWindow, *, deadline: float | None = None
         ) -> tuple[bool, bool]:
-            if same_window_verifier is None:
-                return True, False
-            raised_box = [False]
-
-            def _guarded_verifier(w: ForegroundWindow, **kw: Any) -> bool:
-                try:
-                    return bool(same_window_verifier(w, **kw))
-                except Exception:
-                    raised_box[0] = True
-                    raise
-
-            if getattr(same_window_verifier, "_accepts_deadline", False):
-                setattr(_guarded_verifier, "_accepts_deadline", True)
-            ok = invoke_same_window_verifier(_guarded_verifier, cur_fg, deadline=deadline)
-            return ok, raised_box[0]
+            return self._invoke_same_window_verifier_ex(
+                same_window_verifier, cur_fg, deadline=deadline
+            )
 
         def _is_beep_suppressed() -> bool:
             return bool(suppress_beep() if callable(suppress_beep) else suppress_beep)
@@ -6506,6 +6494,29 @@ class MacOSPlatform(JsonlShimMixin):
             return _ret("aborted", "osascript_unexpected")
         return _ret("aborted", "ineligible_target")
 
+    @staticmethod
+    def _invoke_same_window_verifier_ex(
+        verifier: Callable[..., bool] | None,
+        cur_fg: ForegroundWindow,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[bool, bool]:
+        if verifier is None:
+            return True, False
+        raised_box = [False]
+
+        def _guarded_verifier(w: ForegroundWindow, **kw: Any) -> bool:
+            try:
+                return bool(verifier(w, **kw))
+            except Exception:
+                raised_box[0] = True
+                raise
+
+        if getattr(verifier, "_accepts_deadline", False):
+            setattr(_guarded_verifier, "_accepts_deadline", True)
+        ok = invoke_same_window_verifier(_guarded_verifier, cur_fg, deadline=deadline)
+        return ok, raised_box[0]
+
     def deferred_paste_clipboard(
         self,
         text: str,
@@ -6574,7 +6585,9 @@ class MacOSPlatform(JsonlShimMixin):
             pid=origin_win.pid,
             app_instances=1,
         )
-        ver_ok = invoke_same_window_verifier(same_window_verifier, live_stub, deadline=ver_dl)
+        ver_ok, ver_raised = self._invoke_same_window_verifier_ex(
+            same_window_verifier, live_stub, deadline=ver_dl
+        )
         now_after_ver = time.monotonic()
         if not ver_ok:
             if cancel_token is not None and cancel_token.is_cancelled():
@@ -6583,6 +6596,9 @@ class MacOSPlatform(JsonlShimMixin):
             if now_after_ver >= eff_dl:
                 _note_detail("deadline_exceeded")
                 return "aborted", False
+            if ver_raised:
+                _note_detail("fg_probe_failed")
+                return "retry_later", False
             if now_after_ver >= ver_dl:
                 _note_detail("transient_busy")
                 return "retry_later", False
