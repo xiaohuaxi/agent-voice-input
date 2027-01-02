@@ -2759,6 +2759,268 @@ class TestDiagnoseSparseFastAndSessionInitReport(unittest.TestCase):
         )
         self.assertNotIn("deferred_armed", clean_bad_type)
 
+    def test_diagnose_inline_hotword_reason_guidance_covers_all_codes_and_preserves_json_and_history(
+        self,
+    ) -> None:
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input.config import Config
+        from agent_voice_input.control_ipc import append_diag_record
+        from agent_voice_input.diagnose import (
+            _INLINE_HOTWORD_REASON_GUIDANCE,
+            collect_live_diagnostics,
+            format_live_diagnostics_markdown,
+        )
+        from agent_voice_input.inline_hotwords import INLINE_HOTWORD_REASON_CODES
+
+        # 1. Exhaustive 1:1 coverage of every whitelisted reason code (zero drift, no telemetry wording)
+        self.assertEqual(set(_INLINE_HOTWORD_REASON_GUIDANCE.keys()), set(INLINE_HOTWORD_REASON_CODES))
+        for code, msg in _INLINE_HOTWORD_REASON_GUIDANCE.items():
+            self.assertIsInstance(msg, str)
+            self.assertTrue(msg.strip(), code)
+            self.assertNotIn("\n", msg, code)
+            self.assertNotIn("telemetry", msg.lower(), code)
+            self.assertNotIn("遥测", msg, code)
+        for cli_code in (
+            "duplicate",
+            "ungrounded",
+            "not_found",
+            "protected",
+            "suppressed",
+            "suppress_unreadable",
+            "conflict",
+            "short_ascii_alias",
+            "self_alias",
+            "entry_limit",
+            "max_aliases",
+            "lock_busy",
+            "write_error",
+        ):
+            self.assertIn("agent-voice-input hotwords", _INLINE_HOTWORD_REASON_GUIDANCE[cli_code], cli_code)
+
+        # 2. End-to-end collect_live_diagnostics + Markdown rendering emits per-code guidance without plaintext leaks
+        with tempfile.TemporaryDirectory(prefix="avi-diag-hw-guide-") as td:
+            rt = Path(td) / "rt"
+            rt.mkdir(mode=0o700)
+            env = {
+                "AGENT_VOICE_INPUT_HOME": td,
+                "AGENT_VOICE_INPUT_RUNTIME_DIR": str(rt),
+                "AGENT_VOICE_INPUT_CONFIG": "",
+            }
+            append_diag_record(
+                rt,
+                {
+                    "ts": 1700010000.0,
+                    "seq_id": 1,
+                    "ok": True,
+                    "mode": "general",
+                    "delivery_status": "inline_command",
+                    "asr_ms": 200,
+                    "refine_ms": 300,
+                    "total_ms": 520,
+                    "inline_hotwords_kind": "pure_command",
+                    "inline_hotwords_ops": 2,
+                    "inline_hotwords_changed": False,
+                    "inline_hotword_reasons": ["duplicate", "ungrounded", "SecretPlaintextHotword"],
+                },
+            )
+            append_diag_record(
+                rt,
+                {
+                    "ts": 1700010010.0,
+                    "seq_id": 2,
+                    "ok": True,
+                    "mode": "general",
+                    "delivery_status": "inline_command",
+                    "asr_ms": 210,
+                    "refine_ms": 310,
+                    "total_ms": 540,
+                    "inline_hotwords_kind": "pure_command",
+                    "inline_hotwords_ops": 3,
+                    "inline_hotwords_changed": False,
+                    "inline_hotword_reasons": [
+                        "duplicate",
+                        "not_found",
+                        "protected",
+                        "suppressed",
+                        "conflict",
+                        "short_ascii_alias",
+                        "folded_remove_add",
+                    ],
+                },
+            )
+            payload = collect_live_diagnostics(Config(), env, runtime_dir=rt, last=10)
+            # JSON contract unchanged: reason counts remain plain enum->int map with zero explanation fields added
+            self.assertEqual(
+                payload["summary"]["inline_hotword_reason_counts"],
+                {
+                    "duplicate": 2,
+                    "ungrounded": 1,
+                    "not_found": 1,
+                    "protected": 1,
+                    "suppressed": 1,
+                    "conflict": 1,
+                    "short_ascii_alias": 1,
+                    "folded_remove_add": 1,
+                },
+            )
+            self.assertNotIn("inline_hotword_reason_guidance", payload["summary"])
+            self.assertNotIn("SecretPlaintextHotword", json.dumps(payload, ensure_ascii=False))
+
+            md = format_live_diagnostics_markdown(payload)
+            self.assertIn(
+                "- Inline Hotwords: `2` utterance(s), parsed_ops=`5`, changed=`0`, "
+                "reasons=(`duplicate=2`, `conflict=1`, `folded_remove_add=1`, `not_found=1`, "
+                "`protected=1`, `short_ascii_alias=1`, `suppressed=1`, `ungrounded=1`)",
+                md,
+            )
+            # Explanations appear in deterministic count-desc, code-asc order
+            dup_idx = md.index("  - `duplicate`: ")
+            conf_idx = md.index("  - `conflict`: ")
+            ungr_idx = md.index("  - `ungrounded`: ")
+            self.assertLess(dup_idx, conf_idx)
+            self.assertLess(conf_idx, ungr_idx)
+            self.assertIn("hotwords check <term>", md)
+            self.assertIn("hotwords list", md)
+            self.assertIn("hotwords remove <term> --pin", md)
+            self.assertNotIn("SecretPlaintextHotword", md)
+
+            # status --history stays compact single line with raw enum codes only
+            brief = cli_mod._format_last_result_brief(payload["recent_results"][0])
+            self.assertNotIn("\n", brief)
+            self.assertEqual(
+                brief,
+                "#1 ok inline_command 520ms hw_reasons=duplicate,ungrounded",
+            )
+
+        # Zero reason codes -> no explanation sub-bullets emitted
+        clean_md = format_live_diagnostics_markdown(
+            {
+                "version": "0.36.0",
+                "diag_elapsed_ms": 1,
+                "requested_last": 1,
+                "daemon": {
+                    "online": False,
+                    "state": "stopped",
+                    "pid": None,
+                    "pending_count": 0,
+                    "shim_ok": None,
+                    "asr_provider": "openrouter",
+                    "asr_model": "stt",
+                    "refiner_provider": "agy",
+                    "refiner_model": "gemini-4-hydrogen",
+                    "refiner_effort": "low",
+                },
+                "pipeline": {},
+                "summary": {
+                    "total": 1,
+                    "ok_count": 1,
+                    "failed_or_skipped": 0,
+                    "fallback_count": 0,
+                    "inline_hotwords_records": 1,
+                    "inline_hotwords_ops_total": 1,
+                    "inline_hotwords_changed_count": 1,
+                    "inline_hotword_reason_counts": {},
+                },
+                "session_match": {"matched": False},
+                "storage": {"diag_kb": 0.1, "failed_audio_count": 0, "newest_failed_at": ""},
+                "recent_results": [{"seq_id": 1, "session_tag": "none", "diag_flags": []}],
+                "daemon_log_tail": "",
+            }
+        )
+        self.assertIn("- Inline Hotwords: `1` utterance(s), parsed_ops=`1`, changed=`1`", clean_md)
+        self.assertNotIn("  - `", clean_md)
+
+    def test_single_hop_status_and_doctor_note_inline_hotwords_disabled(self) -> None:
+        from agent_voice_input import cli as cli_mod
+        from agent_voice_input import cli_common, cli_doctor
+        from agent_voice_input.config import (
+            AsrConfig,
+            Config,
+            RefinerConfig,
+            explain_pipeline_selection,
+            resolve_credentials,
+        )
+
+        # 1. status human formatting (_format_status_human / _format_pipeline_rows) for codex-cli & agy single-hop
+        for prov, mod in (("codex-cli", "gpt-6.3-astra"), ("agy", "gemini-helium")):
+            pipe = {
+                "asr": {
+                    "provider": prov,
+                    "model": mod,
+                    "effort": "low",
+                    "single_hop": True,
+                    "ready": True,
+                },
+                "refiner": {
+                    "configured_provider": "auto",
+                    "provider": prov,
+                    "bypassed": True,
+                    "ready": False,
+                },
+            }
+            rows = cli_common._format_pipeline_rows(pipe, include_effort=True)
+            ref_rows = [r for r in rows if r.startswith("Refiner")]
+            self.assertEqual(len(ref_rows), 1)
+            self.assertIn("bypassed (single-hop ASR; inline voice hotwords disabled)", ref_rows[0])
+
+            status_lines = cli_mod._format_status_human(
+                {"ok": True, "pid": 42, "state": "idle", "pipeline": pipe}
+            )
+            self.assertTrue(
+                any(
+                    ln.startswith("Refiner")
+                    and "bypassed (single-hop ASR; inline voice hotwords disabled)" in ln
+                    for ln in status_lines
+                ),
+                status_lines,
+            )
+
+        # 2. doctor refiner check for codex-cli, agy, and cloud single-hop passthrough
+        with tempfile.TemporaryDirectory(prefix="avi-doc-sh-ihw-") as td:
+            rt = Path(td)
+            for prov, expected_sub in (
+                ("codex-cli", "[refiner]   bypassed (single-hop codex-cli audio passthrough; inline voice hotwords disabled)"),
+                ("agy", "[refiner]   bypassed (single-hop agy audio passthrough; inline voice hotwords disabled)"),
+                ("gemini", "[refiner]   bypassed (single-hop ASR passthrough; inline voice hotwords disabled; set refiner.force_on_single_hop=true to run"),
+            ):
+                env = {"GEMINI_API_KEY": "sk-gem-test-1234"} if prov == "gemini" else {}
+                cfg = Config(asr=AsrConfig(provider=prov), refiner=RefinerConfig(provider="auto"))
+                creds = resolve_credentials(cfg, env)
+                pipe = {
+                    "asr": {"provider": prov, "model": "m", "single_hop": True, "ready": True, "reason": "ok"},
+                    "refiner": {
+                        "configured_provider": "auto",
+                        "provider": "off",
+                        "model": "",
+                        "bypassed": True,
+                        "ready": False,
+                        "reason": "bypassed (single-hop ASR passthrough)",
+                    },
+                    "summary": f"ASR {prov}/m (ok) -> Refiner bypassed (single-hop ASR)",
+                }
+                st = cli_doctor._DoctorState(
+                    cfg=cfg,
+                    creds=creds,
+                    env=env,
+                    rt_dir=rt,
+                    as_json=True,
+                    all_secrets=tuple(creds.all_secret_values()),
+                    eff_asr=prov,
+                    asr_is_single_hop=True,
+                    pipeline=pipe,
+                )
+                cli_doctor._doctor_check_refiner(st)
+                joined = "\n".join(st.lines_out)
+                self.assertIn(expected_sub, joined, prov)
+                # Structured JSON pipeline summary contract remains unchanged
+                self.assertIn("Refiner bypassed (single-hop ASR)", st.pipeline["summary"])
+
+        # Cloud explain_pipeline_selection summary contract unchanged
+        env_gem = {"GEMINI_API_KEY": "sk-gem-test-1234"}
+        cfg_gem = Config(asr=AsrConfig(provider="gemini"), refiner=RefinerConfig(provider="auto"))
+        sel = explain_pipeline_selection(cfg_gem, resolve_credentials(cfg_gem, env_gem), env_gem)
+        self.assertIn("Refiner bypassed (single-hop ASR)", sel["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

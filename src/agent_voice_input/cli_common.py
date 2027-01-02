@@ -779,7 +779,7 @@ def _format_pipeline_rows(
         r_prov = str(ref.get("provider") or "").strip()
         r_model = str(ref.get("model") or "").strip()
         if ref.get("bypassed"):
-            r_txt = "bypassed (single-hop ASR)"
+            r_txt = "bypassed (single-hop ASR; inline voice hotwords disabled)"
         elif r_prov == "off":
             if raw_prov == "off":
                 r_txt = "off"

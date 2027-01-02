@@ -207,6 +207,119 @@ def _format_inline_hotwords_info(rec: Mapping[str, Any]) -> str:
 
 _INLINE_HW_NON_REJECT_REASONS: frozenset[str] = frozenset({"folded_remove_add"})
 
+_INLINE_HOTWORD_REASON_GUIDANCE: dict[str, str] = {
+    "protocol_literal_in_draft": (
+        "spoken draft contained literal protocol tag text; kept dictated text verbatim and skipped dictionary writes."
+    ),
+    "forged_boundary_tag": (
+        "spoken draft contained a reserved boundary tag; skipped inline hotword writes for safety."
+    ),
+    "non_trailing_sentinel": (
+        "model placed the inline hotword block before the end of output; stripped safely without writing "
+        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+    ),
+    "multiple_sentinels": (
+        "model emitted multiple inline hotword blocks; stripped safely without writing "
+        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+    ),
+    "unclosed_sentinel": (
+        "model emitted an unclosed inline hotword tag; stripped safely without writing "
+        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+    ),
+    "malformed_sentinel": (
+        "model emitted a malformed inline hotword tag; stripped safely without writing "
+        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+    ),
+    "invalid_json": (
+        "model emitted invalid JSON inside the inline hotword block; stripped safely without writing "
+        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+    ),
+    "invalid_payload": (
+        "model emitted a non-object inline hotword payload; stripped safely without writing "
+        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+    ),
+    "unsupported_version": (
+        "model emitted an unsupported inline hotword protocol version; skipped writing "
+        "(repeat aloud or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+    ),
+    "invalid_ops_list": (
+        "model emitted a missing, empty, or over-limit ops list; skipped writing "
+        "(split into smaller commands or run 'agent-voice-input hotwords add' / 'hotwords remove')."
+    ),
+    "secret_blocked": (
+        "matched secret-redaction patterns; dictionary write skipped for safety "
+        "(credentials are never stored in personal.txt)."
+    ),
+    "invalid_op": (
+        "model emitted an unsupported inline hotword operation; skipped writing "
+        "(run 'agent-voice-input hotwords add' or 'agent-voice-input hotwords remove')."
+    ),
+    "invalid_term": (
+        "term failed personal.txt validation (empty or disallowed characters); "
+        "run 'agent-voice-input hotwords add <term>' to verify syntax."
+    ),
+    "invalid_alias": (
+        "alias failed personal.txt validation (empty, disallowed characters, or invalid for case update); "
+        "run 'agent-voice-input hotwords add <term> --alias <alias>' to verify syntax."
+    ),
+    "short_ascii_alias": (
+        "ASCII alias is shorter than 3 characters (skipped to avoid false replacements); "
+        "use a longer mishearing alias or run 'agent-voice-input hotwords add <term> --alias <alias>'."
+    ),
+    "self_alias": (
+        "alias matched the canonical term itself and was skipped; "
+        "use a distinct mishearing alias via 'agent-voice-input hotwords add <term> --alias <alias>'."
+    ),
+    "ungrounded": (
+        "referenced term or alias did not match this or recent speech (applies to add-alias / remove ops); "
+        "repeat the exact word aloud or run 'agent-voice-input hotwords add' / 'hotwords remove'."
+    ),
+    "folded_remove_add": (
+        "informational: remove + re-add with different casing was folded into an in-place case update "
+        "(existing aliases and metadata preserved)."
+    ),
+    "suppress_unreadable": (
+        "suppress.txt could not be safely read (permissions, symlink, or I/O error); "
+        "check the file beside 'agent-voice-input hotwords path' and run 'agent-voice-input hotwords check'."
+    ),
+    "suppressed": (
+        "term or alias is blocked by suppress.txt; check suppress.txt next to 'agent-voice-input hotwords path' "
+        "or inspect via 'agent-voice-input hotwords list'."
+    ),
+    "conflict": (
+        "conflicting commands in the same turn or collision with an existing term/alias; "
+        "inspect via 'agent-voice-input hotwords check <term>' or 'hotwords list', then update via CLI."
+    ),
+    "entry_limit": (
+        "personal.txt reached the maximum entry limit; prune unused entries with "
+        "'agent-voice-input hotwords list' and 'agent-voice-input hotwords remove <term>'."
+    ),
+    "max_aliases": (
+        "entry reached the maximum alias limit (5); remove unused aliases via "
+        "'agent-voice-input hotwords remove <term> --alias <alias>'."
+    ),
+    "protected": (
+        "entry is protected by '!' pin or '# keep' and cannot be deleted by voice; "
+        "run 'agent-voice-input hotwords remove <term> --pin' or edit personal.txt ('agent-voice-input hotwords path')."
+    ),
+    "duplicate": (
+        "term or alias already exists (or casing already matches) in personal.txt; "
+        "run 'agent-voice-input hotwords check <term>' to inspect, or 'hotwords add' to adjust pin/aliases."
+    ),
+    "not_found": (
+        "term or alias to remove was not found in personal.txt; "
+        "run 'agent-voice-input hotwords list' or 'agent-voice-input hotwords check <term>' to verify."
+    ),
+    "lock_busy": (
+        "hotwords file lock was busy during concurrent access; "
+        "repeat the voice command or run 'agent-voice-input hotwords add' / 'hotwords remove'."
+    ),
+    "write_error": (
+        "failed to write personal.txt (permissions, symlink, or I/O error); "
+        "check daemon.log and run 'agent-voice-input hotwords check'."
+    ),
+}
+
 
 def _append_common_diag_flags(flags: list[str], rec: Mapping[str, Any]) -> None:
     """Append diagnostic clues that apply to both delivered-ok and failed/cancelled records."""
@@ -1184,13 +1297,16 @@ def format_live_diagnostics_markdown(payload: Mapping[str, Any]) -> str:
             ]
             if hw_errors > 0:
                 hw_bits.append(f"errors=`{hw_errors}`")
+            sorted_hw_counts: list[tuple[str, int]] = []
             if hw_counts:
-                rsn_items = [
-                    f"`{k}={v}`"
-                    for k, v in sorted(hw_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-                ]
+                sorted_hw_counts = sorted(
+                    hw_counts.items(), key=lambda kv: (-kv[1], kv[0])
+                )
+                rsn_items = [f"`{k}={v}`" for k, v in sorted_hw_counts]
                 hw_bits.append(f"reasons=({', '.join(rsn_items)})")
             lines.append(f"- Inline Hotwords: {', '.join(hw_bits)}")
+            for k, _cnt in sorted_hw_counts:
+                lines.append(f"  - `{k}`: {_INLINE_HOTWORD_REASON_GUIDANCE[k]}")
 
     if sess_meta.get("matched"):
         lines.append(

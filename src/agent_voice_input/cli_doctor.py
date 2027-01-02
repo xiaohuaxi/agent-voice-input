@@ -1792,12 +1792,12 @@ def _doctor_check_refiner(st: _DoctorState) -> None:
     if ref_info["bypassed"] and not ref_unsafe_err:
         if st.eff_asr in ("codex-cli", "agy"):
             st.emit(
-                f"[refiner]   bypassed (single-hop {st.eff_asr} audio passthrough{extra_tag})"
+                f"[refiner]   bypassed (single-hop {st.eff_asr} audio passthrough{extra_tag}; inline voice hotwords disabled)"
             )
         else:
             target_lbl = st.resolved_ref_prov if raw_ref_prov != "auto" else "Stage 2"
             st.emit(
-                f"[refiner]   bypassed (single-hop ASR passthrough{extra_tag}; set refiner.force_on_single_hop=true to run {target_lbl})"
+                f"[refiner]   bypassed (single-hop ASR passthrough{extra_tag}; inline voice hotwords disabled; set refiner.force_on_single_hop=true to run {target_lbl})"
             )
         _emit_doctor_pipeline(st)
         return

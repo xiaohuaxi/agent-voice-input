@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **CLI explainability polish (`diagnose.py`, `cli_common.py`, `cli_doctor.py`)**:
+  - Expanded human-readable `diagnose` Markdown output with plaintext-free, allowlisted explanations and `agent-voice-input hotwords` CLI remediation hints for every `inline_hotword_reasons` code (while preserving compact single-line `status --history` rows and keeping `--json` schemas unchanged).
+  - Explicitly noted that inline voice hotwords are disabled in `status` and `doctor` single-hop ASR refiner-bypassed summaries (`codex-cli`, `agy`, and cloud single-hop passthrough) without touching `prompts.py`, `inline_hotwords.py`, `hud.py`, `daemon.py`, or native shims.
+
 ## [0.36.0] - 2027-01-02
 
 ### Added
