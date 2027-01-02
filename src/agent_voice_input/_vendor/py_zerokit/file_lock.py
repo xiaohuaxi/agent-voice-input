@@ -333,8 +333,39 @@ class FileLock:
             raise ValueError("I/O operation on released FileLock")
         return self._fd
 
-    def release(self) -> None:
-        """Idempotently unlock and close the lock fd without ever unlinking the file."""
+    def release(self, *, unlock: bool = True) -> None:
+        """Idempotently close the lock fd without ever unlinking the file.
+
+        When ``unlock=True`` (default), explicitly unlocks the lock in the
+        owning process before closing ``fd``. When ``unlock=False`` (POSIX
+        only), skips calling ``flock(LOCK_UN)`` while still unregistering
+        ``fd`` from the process held-fd registry and closing it. This allows a
+        parent process that passed ``lock.fileno()`` to a child process (for
+        example via ``subprocess.Popen(..., pass_fds=(lock.fileno(),))``) to
+        close its own descriptor while keeping the child's ``flock(2)`` lock
+        alive until the child exits. If no other open descriptor references the
+        same open file description, closing the last descriptor automatically
+        drops the kernel ``flock(2)`` lock.
+
+        Repeated calls—including exiting a ``with lock:`` block after calling
+        ``lock.release(unlock=False)``—are safe no-ops and will not invoke
+        ``LOCK_UN`` or double-close ``fd``. In a forked child process
+        (``os.getpid() != owner_pid``), ``release()`` always closes the
+        inherited descriptor without unlocking or touching the held-fd
+        registry regardless of ``unlock``.
+
+        Raises ``TypeError`` if ``unlock`` is not a ``bool``, and
+        ``NotImplementedError`` if ``unlock=False`` on Windows (where Win32
+        ``LockFileEx`` locks are not inheritable by child processes) without
+        mutating lock state.
+        """
+        if not isinstance(unlock, bool):
+            raise TypeError(f"unlock must be bool, got {type(unlock).__name__}")
+        if not unlock and os.name == "nt":
+            raise NotImplementedError(
+                "release(unlock=False) is POSIX-only; "
+                "Windows LockFileEx locks are not inheritable by child processes"
+            )
         self._entered = False
         fd = self._fd
         if fd < 0:
@@ -342,7 +373,8 @@ class FileLock:
         self._fd = -1
         if os.getpid() == self._owner_pid:
             try:
-                self._unlock_fn(fd)
+                if unlock:
+                    self._unlock_fn(fd)
             finally:
                 _release_held_fd(fd)
                 os.close(fd)

@@ -7,9 +7,12 @@ import ctypes
 import errno
 import os
 from pathlib import Path
+import selectors
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -1970,7 +1973,7 @@ class TestM0BRegressionContracts(unittest.TestCase):
                     _os_compat.open_readonly_file(dst, os.O_RDONLY)
             self.assertEqual(
                 m_sleep_ex.call_count,
-                len(_os_compat._zerokit_atomic_io._WIN_REPLACE_RETRY_DELAYS),
+                len(_os_compat._WIN_OPEN_RETRY_DELAYS),
             )
 
             # 4. session_registry write & read use _os_compat.atomic_write_private_bytes / open_readonly_file
@@ -2006,6 +2009,180 @@ class TestM0BRegressionContracts(unittest.TestCase):
             self.assertGreaterEqual(m_aw.call_count, 1)
             self.assertGreaterEqual(m_rep.call_count, 1)
             self.assertGreaterEqual(m_ropen.call_count, 1)
+
+    @unittest.skipIf(os.name == "nt", "POSIX host-specific inherited flock subprocess check")
+    def test_detach_file_lock_keep_child_flock_posix_real_subprocess(self) -> None:
+        """G4 POSIX: real child inheriting FileLock fd via pass_fds keeps flock alive after parent detach."""
+        td = tempfile.TemporaryDirectory(prefix="avi-detach-flock-")
+        self.addCleanup(td.cleanup)
+
+        lock_path = Path(td.name) / "child.lock"
+        lock = _zerokit_file_lock.acquire(lock_path, blocking=False, mode=0o600)
+        self.addCleanup(lock.release)
+
+        pass_fds = _os_compat.inheritable_lock_fds(lock)
+        self.assertEqual(pass_fds, (lock.fileno(),))
+
+        child_script = (
+            "import sys; "
+            "sys.stdout.buffer.write(b'READY\\n'); "
+            "sys.stdout.buffer.flush(); "
+            "sys.stdin.buffer.read()"
+        )
+        tree = _os_compat.spawn_process_tree(
+            [sys.executable, "-c", child_script],
+            pass_fds=pass_fds,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        def _cleanup_tree() -> None:
+            proc = tree.proc
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                tree.terminate(hard=False)
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    tree.terminate(hard=True)
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            tree.close()
+
+        self.addCleanup(_cleanup_tree)
+
+        assert tree.proc.stdout is not None and tree.proc.stdin is not None
+        ready_buf = bytearray()
+        ready_fd = tree.proc.stdout.fileno()
+        deadline = time.monotonic() + 5.0
+        with selectors.DefaultSelector() as sel:
+            sel.register(ready_fd, selectors.EVENT_READ)
+            while b"\n" not in ready_buf:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                if not sel.select(timeout=remaining):
+                    break
+                chunk = os.read(ready_fd, 64)
+                if not chunk:
+                    break
+                ready_buf.extend(chunk)
+        self.assertEqual(bytes(ready_buf), b"READY\n")
+
+        _os_compat.detach_file_lock_keep_child_flock(lock)
+        with self.assertRaises(ValueError):
+            lock.fileno()
+
+        with self.assertRaises(_zerokit_file_lock.LockBusyError):
+            _zerokit_file_lock.acquire(lock_path, blocking=True, timeout=0.0, mode=0o600)
+
+        # Second detach is idempotent and must not disturb the child's held flock.
+        _os_compat.detach_file_lock_keep_child_flock(lock)
+        with self.assertRaises(_zerokit_file_lock.LockBusyError):
+            _zerokit_file_lock.acquire(lock_path, blocking=True, timeout=0.0, mode=0o600)
+
+        tree.proc.stdin.close()
+        self.assertEqual(tree.proc.wait(timeout=5.0), 0)
+
+        with _zerokit_file_lock.acquire(lock_path, blocking=True, timeout=0.0, mode=0o600) as reacquired:
+            self.assertGreaterEqual(reacquired.fileno(), 0)
+
+    def test_detach_file_lock_keep_child_flock_and_open_readonly_mocked_windows(self) -> None:
+        """Simulated Windows path: detach calls zero-arg release() and open_readonly_file uses local retries."""
+        class _WinPermError(PermissionError):
+            def __init__(self, winerror: int | None, msg: str = "denied") -> None:
+                super().__init__(errno.EACCES, msg)
+                if winerror is not None:
+                    self.winerror = winerror
+
+        td = tempfile.TemporaryDirectory(prefix="avi-win-detach-retry-")
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+
+        # 1. Windows detach_file_lock_keep_child_flock calls lock.release() with no arguments
+        #    (never passing unlock=False, which raises NotImplementedError on Windows).
+        lock_path = root / "win_detach.lock"
+        lock = _zerokit_file_lock.acquire(lock_path, blocking=False, mode=0o600)
+        self.addCleanup(lock.release)
+
+        with (
+            mock.patch.object(_os_compat, "is_windows", return_value=True),
+            mock.patch.object(_zerokit_file_lock.os, "name", "nt"),
+            mock.patch.object(lock, "release", wraps=lock.release) as m_release,
+        ):
+            with self.assertRaises(NotImplementedError):
+                lock.release(unlock=False)
+            self.assertGreaterEqual(lock.fileno(), 0)
+            m_release.reset_mock()
+
+            _os_compat.detach_file_lock_keep_child_flock(lock)
+            m_release.assert_called_once_with()
+            with self.assertRaises(ValueError):
+                lock.fileno()
+
+            # Second detach remains idempotent and still invokes zero-arg release().
+            _os_compat.detach_file_lock_keep_child_flock(lock)
+            self.assertEqual(m_release.call_args_list, [mock.call(), mock.call()])
+
+        with _zerokit_file_lock.acquire(lock_path, blocking=True, timeout=0.0, mode=0o600) as reacquired:
+            self.assertGreaterEqual(reacquired.fileno(), 0)
+
+        strict_calls: list[str] = []
+
+        class _StrictZeroArgLock:
+            def release(self) -> None:
+                strict_calls.append("release")
+
+        with mock.patch.object(_os_compat, "is_windows", return_value=True):
+            _os_compat.detach_file_lock_keep_child_flock(_StrictZeroArgLock())  # type: ignore[arg-type]
+        self.assertEqual(strict_calls, ["release"])
+
+        # 2. open_readonly_file uses _os_compat local retry constants without touching _zerokit_atomic_io privates.
+        self.assertEqual(_os_compat._WIN_OPEN_RETRY_WINERRORS, frozenset({5, 32}))
+        self.assertEqual(
+            _os_compat._WIN_OPEN_RETRY_DELAYS,
+            (0.005, 0.010, 0.020, 0.040, 0.080, 0.160),
+        )
+        data_file = root / "readonly_retry.txt"
+        data_file.write_bytes(b"win-retry-ok\n")
+        real_open = os.open
+        attempts = 0
+
+        def _flaky_open(path: str, flags: int) -> int:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise _WinPermError(5, "Access is denied")
+            if attempts == 2:
+                raise _WinPermError(32, "Sharing violation")
+            if attempts == 3:
+                raise PermissionError(errno.EACCES, "CRT EACCES")
+            return real_open(path, flags)
+
+        with (
+            mock.patch.object(_os_compat, "_zerokit_atomic_io", SimpleNamespace()),
+            mock.patch.object(_os_compat, "is_windows", return_value=True),
+            mock.patch.object(_os_compat.os, "open", side_effect=_flaky_open),
+            mock.patch.object(_os_compat.time, "sleep") as m_sleep,
+        ):
+            rfd = _os_compat.open_readonly_file(data_file, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            try:
+                self.assertEqual(os.read(rfd, 64), b"win-retry-ok\n")
+            finally:
+                os.close(rfd)
+        self.assertEqual(attempts, 4)
+        self.assertEqual(
+            m_sleep.call_args_list,
+            [mock.call(d) for d in _os_compat._WIN_OPEN_RETRY_DELAYS[:3]],
+        )
 
     def test_private_fs_wrapper_delegation_and_contract_bridges(self) -> None:
         """Verify _os_compat thin wrappers delegate to py_zerokit.private_fs and preserve local contracts."""

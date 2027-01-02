@@ -72,6 +72,11 @@ _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
 _WIN_LOCK_PROBE_FULL_LOW = 0xFFFFFFFF
 _WIN_LOCK_PROBE_FULL_HIGH = 0xFFFFFFFF
+# Bounded short retries for transient Windows readonly open sharing conflicts
+# (ERROR_ACCESS_DENIED = 5, ERROR_SHARING_VIOLATION = 32);
+# 315 ms total planned sleep backoff, matching py_zerokit.atomic_io replace retries.
+_WIN_OPEN_RETRY_WINERRORS = frozenset({5, 32})
+_WIN_OPEN_RETRY_DELAYS: tuple[float, ...] = (0.005, 0.010, 0.020, 0.040, 0.080, 0.160)
 _TH32CS_SNAPPROCESS = 0x00000002
 _MAX_PATH = 260
 _OSC2_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -437,7 +442,7 @@ def atomic_write_private_bytes(
 def _is_windows_transient_open_perm_error(exc: PermissionError) -> bool:
     winerr = getattr(exc, "winerror", None)
     if winerr is not None:
-        return winerr in _zerokit_atomic_io._WIN_REPLACE_RETRY_WINERRORS
+        return winerr in _WIN_OPEN_RETRY_WINERRORS
     # CPython os.open() on Windows wraps CRT _wopen(), which maps Win32 ERROR_ACCESS_DENIED (5)
     # and ERROR_SHARING_VIOLATION (32) to EACCES (13) with winerror=None.
     return exc.errno == errno.EACCES
@@ -448,7 +453,7 @@ def open_readonly_file(path: PathLike, flags: int) -> int:
     path_str = os.fspath(path)
     if not is_windows():
         return os.open(path_str, flags)
-    for delay in _zerokit_atomic_io._WIN_REPLACE_RETRY_DELAYS:
+    for delay in _WIN_OPEN_RETRY_DELAYS:
         try:
             return os.open(path_str, flags)
         except PermissionError as exc:
@@ -1203,21 +1208,15 @@ def detach_file_lock_keep_child_flock(lock: _zerokit_file_lock.FileLock) -> None
 
     On POSIX, ``flock(2)`` locks belong to the open file description: invoking ``LOCK_UN``
     from the parent drops the lock for any live child that inherited the fd via
-    ``pass_fds``. Closing only the parent fd frees the parent's descriptor while keeping
-    the exclusive lock held until the last child exits. On Windows (where child process
-    trees are governed by Job Objects and lock handles are not inherited), performs a
-    standard ``release()``.
+    ``pass_fds``. Closing only the parent fd via ``lock.release(unlock=False)`` frees the
+    parent's descriptor while keeping the exclusive lock held until the last child exits.
+    On Windows (where child process trees are governed by Job Objects and lock handles are
+    not inherited), performs a standard ``lock.release()``.
     """
     if is_windows():
         lock.release()
         return
-    # Deliberate exception: py_zerokit.file_lock.FileLock.release() issues LOCK_UN on the
-    # owner PID, which would release the shared open-file-description flock held by an
-    # inherited child fd. Replacing _unlock_fn with a no-op lets release() clean _HELD_FDS
-    # and close the parent fd without calling LOCK_UN.
-    if hasattr(lock, "_unlock_fn"):
-        lock._unlock_fn = lambda _fd: None  # type: ignore[attr-defined]
-    lock.release()
+    lock.release(unlock=False)
 
 
 def spawn_process_tree(

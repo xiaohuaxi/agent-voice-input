@@ -118,7 +118,7 @@ WINDOWS_CI_TEST_MODULES: tuple[str, ...] = (
 MAX_SKIPPED_BY_MODULE: dict[str, int] = {
     "tests.test_windows_m1a_ipc_and_transport": 1,  # POSIX pipe fd test
     "tests.test_windows_m1b_runtime": 1,  # POSIX fchmod deduplication check
-    "tests.test_arch_boundaries": 4,  # POSIX host-specific uid/fchmod/flock/kill checks
+    "tests.test_arch_boundaries": 5,  # POSIX host-specific uid/fchmod/flock/kill checks
     "tests.test_architecture_contracts": 3,  # POSIX AF_UNIX / SIGTERM tests
     "tests.test_openai_oauth": 5,  # POSIX S_IMODE / symlink / select(stdin) / mkfifo tests
     "tests.test_cli_auth": 1,  # POSIX chmod/S_IMODE warning test
