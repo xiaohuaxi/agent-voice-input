@@ -2942,6 +2942,7 @@ class TestAgyAudioPipelineAndCli(unittest.TestCase):
             plat1 = _JourneyPlatform(win)
             asr_sh = create_asr_provider(cfg_sh, creds_sh, env=harness.env, runtime_dir=harness.runtime_dir)
             self.assertIsInstance(asr_sh, AgyAudioProvider)
+            asr_sh.clock_fn = _clock
             asr_sh._engine.clock_fn = _clock
             asr_sh._engine.wall_clock_fn = _clock
 
