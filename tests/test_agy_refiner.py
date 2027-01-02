@@ -4169,6 +4169,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
 
                         # Restart worker with flipped capability (with or without prepare_session prewarm)
                         self.assertEqual(ref.evict_connections(), 1)
+                        self.assertTrue(ref._wait_bg_stop_threads(timeout_sec=5.0, join_all=True))
                         env["AGY_TEST_SYS_PROMPT_APPEND"] = next_cap
                         prewarm_pid: int | None = None
                         if use_prewarm:
@@ -4270,6 +4271,7 @@ class TestAgyRefinerProtocolAndSafety(unittest.TestCase):
                         self.assertEqual(st.system_prompt_appended, init_cap == "1")
 
                         self.assertEqual(ref.evict_connections(), 1)
+                        self.assertTrue(ref._wait_bg_stop_threads(timeout_sec=5.0, join_all=True))
                         env["AGY_TEST_SYS_PROMPT_APPEND"] = next_cap
                         prewarm_pid: int | None = None
                         if use_prewarm:
