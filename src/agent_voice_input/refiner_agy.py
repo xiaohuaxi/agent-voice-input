@@ -1986,7 +1986,35 @@ class _AgyRpcChannel:
 
 
 class AgyRefiner(BaseRefiner):
-    """Stage 2 text refiner backed by local Antigravity CLI (``agy acp``) with zero tools."""
+    """Stage 2 text refiner backed by local Antigravity CLI (``agy acp``) with zero tools.
+
+    Lock-order contract (6 instance memory locks + 2 cross-process OS file locks):
+      Memory locks:
+        ``thread_state.lock`` -> ``_worker_lock`` -> ``_state_lock`` -> ``_threads_lock``
+        ``_worker_lock`` -> ``_workdir_lock`` / ``_procs_lock``
+      Invariants & serial paths:
+        - ``_threads_lock``, ``_workdir_lock``, and ``_procs_lock`` never acquire
+          ``_state_lock``, ``_worker_lock``, ``thread_state.lock``, or each other.
+        - ``_state_lock`` may acquire ``_threads_lock`` (``evict_connections`` ->
+          ``_clear_all_thread_cids``), never ``_workdir_lock`` or ``_procs_lock``.
+        - ``_detach_iso_instance_dir`` acquires ``_workdir_lock`` and ``_state_lock``
+          serially (release-then-acquire, non-nested); ``drop_audio_thread`` releases
+          ``_threads_lock`` before its bounded ``_worker_lock.acquire``.
+      Deliberate memory-lock exception:
+        - ``_reap_evicted_worker`` (plus background ``_reap_idle_worker`` and
+          ``_run_prewarm``) uses non-blocking ``_worker_lock.acquire(blocking=False)``
+          so background cleanup never blocks or inverts against an active turn.
+      Cross-process OS file locks (acquired under ``_workdir_lock`` on allocation/scan):
+        ``.iso_mgr.lock`` -> ``<id>.lock`` (strictly ``blocking=False``; orphan cleanup
+        checks legacy pre-R1 ``<id>/.lock`` non-blockingly first).
+      Deliberate file-lock exception:
+        - ``_destroy_iso_dir`` -> ``_release_and_unlink_iso_lock(..., mgr_held=False)``
+          already holds ``<id>.lock`` and attempts a bounded timed acquire of
+          ``.iso_mgr.lock`` (``timeout=1.0``). This reverse direction cannot deadlock
+          because every ``.iso_mgr.lock -> <id>.lock`` holder strictly uses
+          ``blocking=False`` on ``<id>.lock``; on timeout, ``<id>.lock`` is released
+          without unlinking and reclaimed by a future orphan scan.
+    """
 
     provider_name = "agy"
 

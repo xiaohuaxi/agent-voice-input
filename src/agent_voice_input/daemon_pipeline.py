@@ -694,10 +694,7 @@ def _may_run_stage2_refiner(
         return False
     if getattr(refiner, "provider_name", "off") in ("", "off", "none"):
         return False
-    if not cfg.refiner.force_on_single_hop and (
-        isinstance(asr_provider, (GeminiAudioProvider, ChatAudioAsrProvider))
-        or bool(getattr(asr_provider, "single_hop", False))
-    ):
+    if not cfg.refiner.force_on_single_hop and _is_single_hop_asr_provider(asr_provider):
         return False
     return True
 
@@ -853,6 +850,7 @@ class _IsolatedSessionTrackerView:
 
 
 def _is_single_hop_asr_provider(eff_asr: BaseAsrProvider) -> bool:
+    """Return True when ``eff_asr`` has single-hop audio capability (independent of ``force_on_single_hop``)."""
     return bool(
         isinstance(eff_asr, (GeminiAudioProvider, ChatAudioAsrProvider))
         or getattr(eff_asr, "single_hop", False)
@@ -862,6 +860,24 @@ def _is_single_hop_asr_provider(eff_asr: BaseAsrProvider) -> bool:
 _LOCAL_CLI_SINGLE_HOP_ASR_PROVIDERS: frozenset[str] = frozenset({"codex-cli", "agy"})
 
 
+def _resolve_local_cli_single_hop_provider(
+    cfg: Config,
+    asr_provider: Any = None,
+    *,
+    resolved_asr_provider: str = "",
+) -> str:
+    """Return the active local CLI single-hop ASR provider (``'codex-cli'`` / ``'agy'``), or ``''``."""
+    if cfg.refiner.force_on_single_hop:
+        return ""
+    if asr_provider is not None:
+        if not bool(getattr(asr_provider, "single_hop", False)):
+            return ""
+        prov = str(getattr(asr_provider, "provider_name", "") or "").strip().lower()
+    else:
+        prov = (resolved_asr_provider or "").strip().lower()
+    return prov if prov in _LOCAL_CLI_SINGLE_HOP_ASR_PROVIDERS else ""
+
+
 def _is_local_cli_single_hop_asr(
     cfg: Config,
     asr_provider: Any = None,
@@ -869,14 +885,11 @@ def _is_local_cli_single_hop_asr(
     resolved_asr_provider: str = "",
 ) -> bool:
     """Return True when Stage 1 runs a local CLI native audio single-hop provider (Stage 2 uses NoopRefiner, max 1 worker)."""
-    if cfg.refiner.force_on_single_hop:
-        return False
-    if asr_provider is not None:
-        prov = str(getattr(asr_provider, "provider_name", "") or "").strip().lower()
-        return prov in _LOCAL_CLI_SINGLE_HOP_ASR_PROVIDERS and bool(
-            getattr(asr_provider, "single_hop", False)
+    return bool(
+        _resolve_local_cli_single_hop_provider(
+            cfg, asr_provider, resolved_asr_provider=resolved_asr_provider
         )
-    return (resolved_asr_provider or "").strip().lower() in _LOCAL_CLI_SINGLE_HOP_ASR_PROVIDERS
+    )
 
 
 def _is_codex_cli_single_hop_asr(
@@ -885,13 +898,13 @@ def _is_codex_cli_single_hop_asr(
     *,
     resolved_asr_provider: str = "",
 ) -> bool:
-    """Return True when Stage 1 runs codex-cli native audio single-hop (Stage 2 uses NoopRefiner, max 1 worker)."""
-    if cfg.refiner.force_on_single_hop:
-        return False
-    if asr_provider is not None:
-        prov = str(getattr(asr_provider, "provider_name", "") or "").strip().lower()
-        return prov == "codex-cli" and bool(getattr(asr_provider, "single_hop", False))
-    return (resolved_asr_provider or "").strip().lower() == "codex-cli"
+    """Return True when Stage 1 runs codex-cli native audio single-hop (auto/OAuth hot-reload eligible)."""
+    return (
+        _resolve_local_cli_single_hop_provider(
+            cfg, asr_provider, resolved_asr_provider=resolved_asr_provider
+        )
+        == "codex-cli"
+    )
 
 
 def _existing_recoverable_retry_audio(

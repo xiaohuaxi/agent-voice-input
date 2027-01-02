@@ -2785,6 +2785,63 @@ class TestAgyAudioPipelineAndCli(unittest.TestCase):
             self.assertEqual(txt_def.count("local 'agy' CLI detected"), 1, txt_def)
             self.assertIn('[asr] provider = "agy"', txt_def)
 
+    def test_single_hop_predicate_convergence_preserves_orthogonal_semantics(self) -> None:
+        from types import SimpleNamespace
+        from agent_voice_input.config import Config, RefinerConfig
+        from agent_voice_input.daemon_pipeline import (
+            _is_codex_cli_single_hop_asr,
+            _is_local_cli_single_hop_asr,
+            _is_single_hop_asr_provider,
+            _resolve_local_cli_single_hop_provider,
+        )
+
+        cfg_default = Config()
+        cfg_forced = Config(refiner=RefinerConfig(force_on_single_hop=True))
+
+        codex_sh = SimpleNamespace(provider_name="codex-cli", single_hop=True)
+        agy_sh = SimpleNamespace(provider_name=" AGY ", single_hop=True)
+        cloud_sh = SimpleNamespace(provider_name="gemini", single_hop=True)
+        non_sh_codex = SimpleNamespace(provider_name="codex-cli", single_hop=False)
+        plain_asr = SimpleNamespace(provider_name="openrouter", single_hop=False)
+
+        # 1. Provider capability predicate (independent of force_on_single_hop)
+        self.assertTrue(_is_single_hop_asr_provider(codex_sh))
+        self.assertTrue(_is_single_hop_asr_provider(agy_sh))
+        self.assertTrue(_is_single_hop_asr_provider(cloud_sh))
+        self.assertFalse(_is_single_hop_asr_provider(non_sh_codex))
+        self.assertFalse(_is_single_hop_asr_provider(plain_asr))
+
+        # 2. Shared local-CLI single-hop resolver & orthogonal local-CLI vs codex-cli predicates
+        self.assertEqual(_resolve_local_cli_single_hop_provider(cfg_default, codex_sh), "codex-cli")
+        self.assertTrue(_is_local_cli_single_hop_asr(cfg_default, codex_sh))
+        self.assertTrue(_is_codex_cli_single_hop_asr(cfg_default, codex_sh))
+
+        self.assertEqual(_resolve_local_cli_single_hop_provider(cfg_default, agy_sh), "agy")
+        self.assertTrue(_is_local_cli_single_hop_asr(cfg_default, agy_sh))
+        self.assertFalse(_is_codex_cli_single_hop_asr(cfg_default, agy_sh))
+
+        self.assertEqual(_resolve_local_cli_single_hop_provider(cfg_default, cloud_sh), "")
+        self.assertFalse(_is_local_cli_single_hop_asr(cfg_default, cloud_sh))
+        self.assertFalse(_is_codex_cli_single_hop_asr(cfg_default, cloud_sh))
+
+        self.assertEqual(_resolve_local_cli_single_hop_provider(cfg_default, non_sh_codex), "")
+        self.assertFalse(_is_local_cli_single_hop_asr(cfg_default, non_sh_codex))
+        self.assertFalse(_is_codex_cli_single_hop_asr(cfg_default, non_sh_codex))
+
+        # 3. force_on_single_hop disables local-CLI single-hop bypass uniformly
+        self.assertEqual(_resolve_local_cli_single_hop_provider(cfg_forced, codex_sh), "")
+        self.assertFalse(_is_local_cli_single_hop_asr(cfg_forced, codex_sh))
+        self.assertFalse(_is_codex_cli_single_hop_asr(cfg_forced, codex_sh))
+        self.assertFalse(_is_local_cli_single_hop_asr(cfg_forced, agy_sh))
+
+        # 4. Pre-instantiation resolved_asr_provider fallback
+        self.assertTrue(_is_local_cli_single_hop_asr(cfg_default, None, resolved_asr_provider="codex-cli"))
+        self.assertTrue(_is_codex_cli_single_hop_asr(cfg_default, None, resolved_asr_provider="codex-cli"))
+        self.assertTrue(_is_local_cli_single_hop_asr(cfg_default, None, resolved_asr_provider="agy"))
+        self.assertFalse(_is_codex_cli_single_hop_asr(cfg_default, None, resolved_asr_provider="agy"))
+        self.assertFalse(_is_local_cli_single_hop_asr(cfg_default, None, resolved_asr_provider="gemini"))
+        self.assertFalse(_is_local_cli_single_hop_asr(cfg_default, None, resolved_asr_provider=""))
+
 
 if __name__ == "__main__":
     unittest.main()
