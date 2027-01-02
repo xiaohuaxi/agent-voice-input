@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.2] - 2027-01-02
+
+> Note: `0.36.1` was tagged only and not published to PyPI or GitHub Releases because the release workflow hit a 30s `pwsh` startup timeout in `tests/test_windows_m3_local_cli_refiners.py` on `ubuntu-latest` (Python 3.13); `0.36.2` carries forward all CLI explainability polish, lock-order/predicate/doc baseline cleanup, and everyday journey offline tests from `0.36.1` alongside the non-interactive `pwsh` test hardening below.
+
+### Fixed
+- **Hardened non-interactive `pwsh` invocation in `install.ps1` contract test (`tests/test_windows_m3_local_cli_refiners.py`)**:
+  - Added `-NoLogo`, `stdin=subprocess.DEVNULL`, explicit `encoding="utf-8"` / `errors="replace"`, `POWERSHELL_UPDATECHECK=Off` / `POWERSHELL_TELEMETRY_OPTOUT=1` / `DOTNET_CLI_TELEMETRY_OPTOUT=1` / `DOTNET_NOLOGO=1`, and a `60s` timeout to `test_install_ps1_uv_update_shell_full_path_and_ascii_contract` to prevent cold-start timeouts under multi-worker Linux CI load.
+
 ## [0.36.1] - 2027-01-02
+
+> Note: Tagged only; not published to PyPI or GitHub Releases (superseded by `0.36.2` after `ubuntu-latest` Python 3.13 release CI hit a 30s `pwsh` timeout in `tests/test_windows_m3_local_cli_refiners.py`).
 
 ### Changed
 - **CLI explainability polish & non-UTF-8 stdout safety (`diagnose.py`, `cli_common.py`, `cli_doctor.py`)**:
