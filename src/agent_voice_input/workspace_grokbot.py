@@ -163,10 +163,7 @@ def _open_regular_readonly(
         fd = os.open(str(path), flags)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            os.close(fd)
-            if raise_on_error:
-                raise OSError("non_regular_file")
-            return None
+            raise OSError("non_regular_file")
         return fd, st
     except FileNotFoundError:
         return None
@@ -386,15 +383,29 @@ def read_grokbot_selection(
     if root is None:
         return None
     slot = _read_slice_value(root, _KEY_ACCOUNT_SLOT, _SLICE_MAX_BYTES, raise_on_error=raise_on_error)
+    if slot is None or slot == "":
+        return None
     acct = _encode_account_slot(slot)
     if acct is None:
+        if raise_on_error:
+            raise ValueError("invalid_account_slot")
         return None
     if deadline is not None and time.monotonic() >= deadline:
         return None
     sel_key = _KEY_ACCOUNT_FMT.format(acct=acct, suffix=_SUFFIX_LAST_AGENT)
     sel_val = _read_slice_value(root, sel_key, _SLICE_MAX_BYTES, raise_on_error=raise_on_error)
-    raw_aid = sel_val.get("agentId") if isinstance(sel_val, dict) else None
+    if sel_val is None:
+        return None
+    if not isinstance(sel_val, dict):
+        if raise_on_error:
+            raise ValueError("invalid_selection_value")
+        return None
+    raw_aid = sel_val.get("agentId")
+    if raw_aid is None or raw_aid == "":
+        return None
     if not isinstance(raw_aid, str) or not _AGENT_ID_RE.fullmatch(raw_aid):
+        if raise_on_error:
+            raise ValueError("invalid_agent_id")
         return None
     rep_key = _KEY_ACCOUNT_FMT.format(
         acct=acct, suffix=_SUFFIX_REPLICA_FMT.format(agent_id=raw_aid)

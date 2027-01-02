@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -1534,6 +1535,69 @@ class TestGrokbotDaemonPipelineAndVerifier(unittest.TestCase):
             # Cleanly deleted selection file -> returns None (no exception), verifier returns False
             self.assertIsNone(read_grokbot_selection(home=home, raise_on_error=True))
             self.assertFalse(verifier(orig_win))
+
+            # P1-R2-1: Corrupt non-empty identity fields MUST raise ValueError under raise_on_error=True
+            # while remaining None under default lenient mode; valid empty/unselected states return None.
+            acct_key = "sand.client.slice.client-meta.account-slot"
+            sel_key = f"sand.client.slice.account.{urllib.parse.quote(_SLOT_A, safe='')}.selection.last-agent"
+            for bad_aid in ("not-a-uuid", "../etc/passwd", 123, f"{_UUID_A}-extra", "   ", True):
+                _write_blob_atomic(_persist_dir(home), acct_key, {"schemaVersion": 1, "value": _SLOT_A})
+                _write_blob_atomic(_persist_dir(home), sel_key, {"schemaVersion": 1, "value": {"agentId": bad_aid}})
+                self.assertIsNone(read_grokbot_selection(home=home), f"lenient failed for agentId={bad_aid!r}")
+                with self.assertRaises(ValueError, msg=f"strict failed for agentId={bad_aid!r}"):
+                    read_grokbot_selection(home=home, raise_on_error=True)
+
+            for bad_sel_val in ("oops", 123, ["a"]):
+                _write_blob_atomic(_persist_dir(home), acct_key, {"schemaVersion": 1, "value": _SLOT_A})
+                _write_blob_atomic(_persist_dir(home), sel_key, {"schemaVersion": 1, "value": bad_sel_val})
+                self.assertIsNone(read_grokbot_selection(home=home), f"lenient failed for sel_val={bad_sel_val!r}")
+                with self.assertRaises(ValueError, msg=f"strict failed for sel_val={bad_sel_val!r}"):
+                    read_grokbot_selection(home=home, raise_on_error=True)
+
+            for bad_slot in (123, True, "   ", "bad\nslot", "a" * 600, {"acct": "x"}):
+                _write_blob_atomic(_persist_dir(home), acct_key, {"schemaVersion": 1, "value": bad_slot})
+                self.assertIsNone(read_grokbot_selection(home=home), f"lenient failed for slot={bad_slot!r}")
+                with self.assertRaises(ValueError, msg=f"strict failed for slot={bad_slot!r}"):
+                    read_grokbot_selection(home=home, raise_on_error=True)
+
+            # Valid empty / unselected states MUST return None cleanly even under raise_on_error=True
+            for empty_slot in (None, ""):
+                _write_blob_atomic(_persist_dir(home), acct_key, {"schemaVersion": 1, "value": empty_slot})
+                self.assertIsNone(read_grokbot_selection(home=home, raise_on_error=True))
+                self.assertFalse(verifier(orig_win))
+            _write_blob_atomic(_persist_dir(home), acct_key, {"schemaVersion": 1, "value": _SLOT_A})
+            for empty_sel in (None, {}, {"agentId": None}, {"agentId": ""}):
+                _write_blob_atomic(_persist_dir(home), sel_key, {"schemaVersion": 1, "value": empty_sel})
+                self.assertIsNone(read_grokbot_selection(home=home, raise_on_error=True))
+                self.assertFalse(verifier(orig_win))
+
+            # P2-R2-2: Non-regular fstat after os.open MUST close fd exactly once (no double-close / EBADF)
+            from agent_voice_input.workspace_grokbot import _open_regular_readonly
+
+            probe_file = Path(td) / "toctou_target.blob"
+            probe_file.write_bytes(b"x")
+            dir_stat = os.stat(td)
+            self.assertFalse(stat.S_ISREG(dir_stat.st_mode))
+            for strict in (True, False):
+                closed_fds: list[int] = []
+
+                def _fake_close(fd: int, _closed: list[int] = closed_fds) -> None:
+                    if fd in _closed:
+                        raise OSError(errno.EBADF, "Bad file descriptor")
+                    _closed.append(fd)
+
+                with (
+                    mock.patch("agent_voice_input.workspace_grokbot.os.open", return_value=4242),
+                    mock.patch("agent_voice_input.workspace_grokbot.os.fstat", return_value=dir_stat),
+                    mock.patch("agent_voice_input.workspace_grokbot.os.close", side_effect=_fake_close),
+                ):
+                    if strict:
+                        with self.assertRaises(OSError) as cm:
+                            _open_regular_readonly(probe_file, raise_on_error=True)
+                        self.assertEqual(str(cm.exception), "non_regular_file")
+                    else:
+                        self.assertIsNone(_open_regular_readonly(probe_file, raise_on_error=False))
+                self.assertEqual(closed_fds, [4242], f"expected single close for raise_on_error={strict}")
 
             # 7) Different window / different app delegates to normal platform focus guard (returns True)
             other_win = ForegroundWindow(99, "Notes", "Memo", bundle_id="com.apple.Notes")

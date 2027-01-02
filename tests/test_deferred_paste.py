@@ -5544,6 +5544,39 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             mb.close()
 
     def test_mouse_activity_retry_2_5s_pacing_session_conflict_whole_slot_and_backoff(self) -> None:
+        def _install_busy_wait_probe(
+            mb: PendingDeliveryMailbox,
+            *,
+            target_seq: int,
+            check_t: float,
+            on_busy_wait_entered: threading.Event,
+            on_rechecked_at_t: threading.Event,
+            min_busy_dur: float = 2.0,
+        ) -> None:
+            orig_wait_item = mb._wait_interruptible_item
+            orig_cv_wait = mb._dp_cv.wait
+            wait_state: dict[str, Any] = {"seq": None, "dur": 0.0}
+
+            def _wrapped_wait_item(key: Any, item: Any, duration_sec: float) -> bool:
+                wait_state["seq"] = item.seq_id
+                wait_state["dur"] = float(duration_sec)
+                try:
+                    return orig_wait_item(key, item, duration_sec)
+                finally:
+                    wait_state["seq"] = None
+                    wait_state["dur"] = 0.0
+
+            def _wrapped_cv_wait(timeout: float | None = None) -> bool:
+                if wait_state["seq"] == target_seq and wait_state["dur"] >= min_busy_dur:
+                    if not on_busy_wait_entered.is_set():
+                        on_busy_wait_entered.set()
+                    if mb._clock_fn() == check_t:
+                        on_rechecked_at_t.set()
+                return orig_cv_wait(timeout=timeout)
+
+            mb._wait_interruptible_item = _wrapped_wait_item  # type: ignore[method-assign]
+            mb._dp_cv.wait = _wrapped_cv_wait  # type: ignore[method-assign]
+
         # Part 1: mouse_down_count quiet check + exact 2.5s clipboard busy pacing (blocked at 2.49s, delivers at 2.50s+)
         mono = {"t": 100.0}
         busy_until = {"t": 0.0}
@@ -5551,17 +5584,9 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
         deliver_calls: list[dict[str, Any]] = []
         done_two = threading.Event()
         first_pasted = threading.Event()
+        busy_wait_entered = threading.Event()
         seen_at_249 = threading.Event()
-        at_249_checks = {"n": 0}
         logs_1: list[str] = []
-
-        def _clock_1() -> float:
-            t = mono["t"]
-            if t == 102.49:
-                at_249_checks["n"] += 1
-                if at_249_checks["n"] >= 3:
-                    seen_at_249.set()
-            return t
 
         def _probe_1(_sid: int, **_kw: Any) -> DeferredProbeResult:
             if not probe_state["in_grok"]:
@@ -5576,16 +5601,20 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
         def _deliver_1(txt: str, win: ForegroundWindow, **kw: Any) -> tuple[str, bool]:
             del win
             deliver_calls.append({"text": txt, **kw})
-            if len(deliver_calls) == 1:
-                return "pasted", True
-            done_two.set()
+            if len(deliver_calls) >= 2:
+                # Unblock early if a regression delivers item 2 prematurely before 2.50s
+                seen_at_249.set()
             return "pasted", True
 
         def _on_pasted_locked_1(used_clip: bool) -> None:
             if used_clip:
                 busy_until["t"] = mono["t"] + 2.5
-                if len(deliver_calls) == 1:
-                    first_pasted.set()
+
+        def _on_pasted_after_1(seq_id: int, _win: ForegroundWindow) -> None:
+            if seq_id == 1:
+                first_pasted.set()
+            elif seq_id == 2:
+                done_two.set()
 
         mb1 = PendingDeliveryMailbox(
             platform_kind="macos",
@@ -5595,10 +5624,18 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             root_cancel_token=CancelToken(),
             clipboard_busy_until_fn=lambda: busy_until["t"],
             on_pasted_locked=_on_pasted_locked_1,
+            on_pasted_after=_on_pasted_after_1,
             log_fn=logs_1.append,
-            clock_fn=_clock_1,
+            clock_fn=lambda: mono["t"],
             poll_interval_sec=0.01,
             settle_sec=0.0,
+        )
+        _install_busy_wait_probe(
+            mb1,
+            target_seq=2,
+            check_t=102.49,
+            on_busy_wait_entered=busy_wait_entered,
+            on_rechecked_at_t=seen_at_249,
         )
         try:
             orig = self._grok_win()
@@ -5613,17 +5650,22 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             self.assertEqual(deliver_calls[0]["expected_mouse_down_count"], 41)
             self.assertEqual(deliver_calls[0]["desktop_session_anchor"], anchor)
             self.assertIs(deliver_calls[0]["same_window_verifier"], ver)
+            # Wait until worker actually enters the 2.5s busy wait (end_ts=102.50 already latched) before advancing clock
+            self.assertTrue(busy_wait_entered.wait(timeout=3.0))
             # At 2.49s (10ms before 2.50s busy boundary), item 2 MUST still NOT deliver
-            mono["t"] = 102.49
-            mb1.wake()
+            with mb1._dp_lock:
+                mono["t"] = 102.49
+                mb1._dp_cv.notify_all()
             self.assertTrue(seen_at_249.wait(timeout=3.0))
-            self.assertFalse(done_two.is_set())
-            self.assertEqual(len(deliver_calls), 1)
-            # At 2.50s exact boundary, item 2 delivers
-            mono["t"] = 102.50
-            mb1.wake()
+            with mb1._dp_lock:
+                self.assertFalse(done_two.is_set())
+                self.assertEqual(len(deliver_calls), 1)
+                # At 2.50s exact boundary, item 2 delivers
+                mono["t"] = 102.50
+                mb1._dp_cv.notify_all()
             self.assertTrue(done_two.wait(timeout=3.0))
             self.assertEqual([c["text"] for c in deliver_calls], ["first", "second"])
+            self.assertEqual(mb1.pending_count(), 0)
         finally:
             mb1.close()
 
@@ -5632,8 +5674,8 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
         busy_race = {"t": 0.0}
         race_in_grok = {"v": False}
         race_injected = threading.Event()
+        race_busy_wait_entered = threading.Event()
         race_seen_249 = threading.Event()
-        race_249_n = {"n": 0}
         race_delivered = threading.Event()
         race_deliver_calls: list[str] = []
 
@@ -5656,14 +5698,6 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
 
         race_lock = _RaceInjectLock()
 
-        def _clock_race() -> float:
-            t = mono_race["t"]
-            if t == 302.49:
-                race_249_n["n"] += 1
-                if race_249_n["n"] >= 3:
-                    race_seen_249.set()
-            return t
-
         def _probe_race(_sid: int, **_kw: Any) -> DeferredProbeResult:
             if not race_in_grok["v"]:
                 return DeferredProbeResult(bundle_id="com.apple.Safari", hwnd=0, app_pid=55, app_instances=0, key_down_count=1, mouse_down_count=1, key_count_available=True)
@@ -5671,7 +5705,9 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
 
         def _deliver_race(txt: str, _win: ForegroundWindow, **_kw: Any) -> tuple[str, bool]:
             race_deliver_calls.append(txt)
-            race_delivered.set()
+            # Unblock wait probes early if a regression skips the post-lock busy recheck
+            race_busy_wait_entered.set()
+            race_seen_249.set()
             return "pasted", True
 
         mb_race = PendingDeliveryMailbox(
@@ -5681,9 +5717,17 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             deliver_fn=_deliver_race,
             root_cancel_token=CancelToken(),
             clipboard_busy_until_fn=lambda: busy_race["t"],
-            clock_fn=_clock_race,
+            on_pasted_after=lambda _seq, _w: race_delivered.set(),
+            clock_fn=lambda: mono_race["t"],
             poll_interval_sec=0.01,
             settle_sec=0.0,
+        )
+        _install_busy_wait_probe(
+            mb_race,
+            target_seq=101,
+            check_t=302.49,
+            on_busy_wait_entered=race_busy_wait_entered,
+            on_rechecked_at_t=race_seen_249,
         )
         try:
             orig = self._grok_win()
@@ -5698,19 +5742,25 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             race_in_grok["v"] = True
             mb_race.wake()
             self.assertTrue(race_injected.wait(timeout=3.0))
-            # Post-lock check MUST release _deliver_lock and NOT invoke deliver_fn at 2.49s
-            mono_race["t"] = 302.49
-            mb_race.wake()
-            self.assertTrue(race_seen_249.wait(timeout=3.0))
+            # Wait until post-lock check releases _deliver_lock and establishes the 2.5s busy wait
+            self.assertTrue(race_busy_wait_entered.wait(timeout=3.0))
             self.assertEqual(race_deliver_calls, [])
-            # Verify lock was not leaked
+            # Verify _deliver_lock was released before waiting
             self.assertTrue(race_lock._raw.acquire(blocking=False))
             race_lock._raw.release()
-            # At 2.50s, delivery proceeds cleanly
-            mono_race["t"] = 302.50
-            mb_race.wake()
+            # Post-lock check MUST NOT invoke deliver_fn at 2.49s
+            with mb_race._dp_lock:
+                mono_race["t"] = 302.49
+                mb_race._dp_cv.notify_all()
+            self.assertTrue(race_seen_249.wait(timeout=3.0))
+            with mb_race._dp_lock:
+                self.assertEqual(race_deliver_calls, [])
+                # At 2.50s, delivery proceeds cleanly
+                mono_race["t"] = 302.50
+                mb_race._dp_cv.notify_all()
             self.assertTrue(race_delivered.wait(timeout=3.0))
             self.assertEqual(race_deliver_calls, ["after_busy_race"])
+            self.assertEqual(mb_race.pending_count(), 0)
         finally:
             mb_race.close()
 
@@ -5867,13 +5917,35 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             mb3.close()
 
     def test_p0_1_terminal_channels_keep_single_item_session_conflict_semantics(self) -> None:
-        # Regression (Astra P0-1 + Neon P1-1): Ghostty & tmux slots MUST NOT whole-slot revoke on session_conflict;
-        # after head item aborts with transient session_conflict, 2nd item in the same slot stays queued and delivers
-        # once the session recovers (including 8-hex -> UUIDv4 compatible slot rekey).
+        # Regression (Astra P0-1/P1-R2-2 + Neon P1-1): Ghostty & tmux slots MUST NOT whole-slot revoke on
+        # session_conflict; cover BOTH exact same-key pairs (no rekey — fails on 4bb8675!) and 8-hex -> UUIDv4
+        # compatible rekey pairs. After head item aborts with transient session_conflict, 2nd item MUST remain
+        # queued and deliver once the session recovers.
         uuid_full = "11223344-5566-4777-8888-999900001111"
-        for label, make_wins, target_bundle, target_hwnd in (
+        for label, expect_same_key, make_wins, target_bundle, target_hwnd in (
             (
-                "ghostty",
+                "ghostty_same_key",
+                True,
+                lambda: (
+                    _ghostty_win(hwnd=101, title=f"claude [#{uuid_full}]", surface_id="surf-1"),
+                    _ghostty_win(hwnd=101, title=f"claude [#{uuid_full}]", surface_id="surf-1"),
+                ),
+                "com.mitchellh.ghostty",
+                101,
+            ),
+            (
+                "tmux_same_key",
+                True,
+                lambda: (
+                    _terminal_tmux_win(hwnd=202, title=f"claude [#{uuid_full}]", tmux_socket="/tmp/tmux-1000/default", tmux_pane="%1"),
+                    _terminal_tmux_win(hwnd=202, title=f"claude [#{uuid_full}]", tmux_socket="/tmp/tmux-1000/default", tmux_pane="%1"),
+                ),
+                "com.apple.Terminal",
+                202,
+            ),
+            (
+                "ghostty_rekey",
+                False,
                 lambda: (
                     _ghostty_win(hwnd=101, title="claude [#11223344]", surface_id="surf-1"),
                     _ghostty_win(hwnd=101, title=f"claude [#{uuid_full}]", surface_id="surf-1"),
@@ -5882,7 +5954,8 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
                 101,
             ),
             (
-                "tmux",
+                "tmux_rekey",
+                False,
                 lambda: (
                     _terminal_tmux_win(hwnd=202, title="claude [#11223344]", tmux_socket="/tmp/tmux-1000/default", tmux_pane="%1"),
                     _terminal_tmux_win(hwnd=202, title=f"claude [#{uuid_full}]", tmux_socket="/tmp/tmux-1000/default", tmux_pane="%1"),
@@ -5894,7 +5967,7 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             with self.subTest(channel=label):
                 win1, win2 = make_wins()
                 phase = {"returned": False, "first_conflict_done": False}
-                first_done = threading.Event()
+                first_disarmed = threading.Event()
                 second_pasted = threading.Event()
                 delivered: list[str] = []
                 logs: list[str] = []
@@ -5904,16 +5977,21 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
                         return DeferredProbeResult(bundle_id="com.apple.Safari", hwnd=999, app_pid=55, app_instances=0, key_down_count=1, key_count_available=True)
                     return DeferredProbeResult(bundle_id=_b, hwnd=_h, app_pid=88, app_instances=1, title=f"claude [#{uuid_full}]", key_down_count=1, key_count_available=True)
 
-                def _deliver(txt: str, _win: ForegroundWindow, *, on_detail=None, _ph=phase, _d=delivered, _fd=first_done, _sp=second_pasted, **_kw: Any) -> tuple[str, bool]:
+                def _deliver(txt: str, _win: ForegroundWindow, *, on_detail=None, _ph=phase, _d=delivered, **_kw: Any) -> tuple[str, bool]:
                     if not _ph["first_conflict_done"]:
                         _ph["first_conflict_done"] = True
+                        # Park away after head conflict so test deterministically verifies tail survival before recovery
+                        _ph["returned"] = False
                         if on_detail:
                             on_detail("session_conflict")
-                        _fd.set()
                         return "aborted", False
                     _d.append(txt)
-                    _sp.set()
                     return "pasted", False
+
+                def _log(msg: str, _logs=logs, _fd=first_disarmed) -> None:
+                    _logs.append(msg)
+                    if "seq=1, reason=aborted, detail=session_conflict" in msg:
+                        _fd.set()
 
                 mb = PendingDeliveryMailbox(
                     platform_kind="macos",
@@ -5921,17 +5999,33 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
                     probe_fn=_probe,
                     deliver_fn=_deliver,
                     root_cancel_token=CancelToken(),
-                    log_fn=logs.append,
+                    on_pasted_after=lambda seq_id, _w, _sp=second_pasted: _sp.set() if seq_id == 2 else None,
+                    log_fn=_log,
                     poll_interval_sec=0.01,
                     settle_sec=0.0,
                 )
                 try:
+                    k1 = mb.resolve_target_key(win1)
+                    k2 = mb.resolve_target_key(win2)
+                    self.assertIsNotNone(k1)
+                    self.assertIsNotNone(k2)
+                    if expect_same_key:
+                        self.assertEqual(k1, k2)
+                    else:
+                        self.assertNotEqual(k1, k2)
                     self.assertTrue(mb.enqueue(origin_win=win1, text="term_first", seq_id=1, fallback_id=101, shim_instance_id=1, timeout_sec=60))
                     self.assertTrue(mb.enqueue(origin_win=win2, text="term_second", seq_id=2, fallback_id=102, shim_instance_id=1, force_same_slot=True, timeout_sec=60))
                     self.assertEqual(mb.pending_count(), 2)
                     phase["returned"] = True
                     mb.wake()
-                    self.assertTrue(first_done.wait(timeout=3.0))
+                    self.assertTrue(first_disarmed.wait(timeout=3.0))
+                    # After head session_conflict completes, tail item MUST remain alive in slot (fails on 4bb8675!)
+                    self.assertEqual(mb.pending_count(), 1)
+                    assert k2 is not None
+                    self.assertTrue(mb.has_live_items(k2))
+                    # Recover session -> 2nd item delivers automatically and mailbox drains cleanly
+                    phase["returned"] = True
+                    mb.wake()
                     self.assertTrue(second_pasted.wait(timeout=3.0))
                     self.assertEqual(delivered, ["term_second"])
                     self.assertEqual(mb.pending_count(), 0)
@@ -5950,6 +6044,7 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
         phase_a = {"in_grok": False}
         in_deliver = threading.Event()
         release_deliver = threading.Event()
+        old_tail_disarmed = threading.Event()
         logs_a: list[str] = []
 
         def _probe_a(_sid: int, **_kw: Any) -> DeferredProbeResult:
@@ -5966,13 +6061,18 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
                 return "aborted", False
             return "pasted", True
 
+        def _log_a(msg: str) -> None:
+            logs_a.append(msg)
+            if "seq=2, reason=session_conflict" in msg:
+                old_tail_disarmed.set()
+
         mb_a = PendingDeliveryMailbox(
             platform_kind="macos",
             deliver_lock=deliver_lock,
             probe_fn=_probe_a,
             deliver_fn=_deliver_a,
             root_cancel_token=CancelToken(),
-            log_fn=logs_a.append,
+            log_fn=_log_a,
             poll_interval_sec=0.01,
             settle_sec=0.0,
         )
@@ -6007,6 +6107,8 @@ class TestMacOSGrokBotDeferredClipboardMailbox(unittest.TestCase):
             release_deliver.set()
             th.join(timeout=3.0)
             self.assertFalse(th.is_alive())
+            # Wait for worker's unlocked post-finally log emission before asserting on logs_a
+            self.assertTrue(old_tail_disarmed.wait(timeout=3.0))
             self.assertFalse(concurrent_obs["had_live_before"])
             self.assertTrue(concurrent_obs["enqueued"])
             # New seq=3 MUST remain armed and untouched by old1's conflict!

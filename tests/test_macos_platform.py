@@ -14383,7 +14383,7 @@ class MacOSGrokBotDeferredClipboardTests(unittest.TestCase):
             env = {"HOME": str(home)}
             persist = home / "Library" / "Application Support" / "Grok Bot" / "sand-client-persistence"
             persist.mkdir(parents=True)
-            _write_kblob(persist, "sand.client.slice.client-meta.account-slot", slot)
+            acct_path = _write_kblob(persist, "sand.client.slice.client-meta.account-slot", slot)
             sel_key = f"sand.client.slice.account.{acct_enc}.selection.last-agent"
             sel_path = _write_kblob(persist, sel_key, {"agentId": uuid_a})
 
@@ -14479,6 +14479,57 @@ class MacOSGrokBotDeferredClipboardTests(unittest.TestCase):
                 finally:
                     sel_path.write_text(saved_sel, encoding="utf-8")
 
+                # 2b) P1-R2-1: Corrupt non-empty agentId / non-dict selection / invalid account-slot under
+                #     real production verifier MUST be classified as focus_changed (direct) and
+                #     retry_later + fg_probe_failed (deferred, zero RPCs) — NEVER session_conflict!
+                saved_acct = acct_path.read_text(encoding="utf-8")
+                try:
+                    for bad_case, mutate in (
+                        ("invalid_agent_uuid", lambda: _write_kblob(persist, sel_key, {"agentId": "not-a-uuid"})),
+                        ("invalid_agent_type", lambda: _write_kblob(persist, sel_key, {"agentId": 12345})),
+                        ("non_dict_selection", lambda: _write_kblob(persist, sel_key, "corrupt_selection")),
+                        ("invalid_account_type", lambda: _write_kblob(persist, "sand.client.slice.client-meta.account-slot", 12345)),
+                        ("invalid_account_ctrl", lambda: _write_kblob(persist, "sand.client.slice.client-meta.account-slot", "bad\nslot")),
+                    ):
+                        acct_path.write_text(saved_acct, encoding="utf-8")
+                        sel_path.write_text(saved_sel, encoding="utf-8")
+                        mutate()
+                        with self.subTest(corrupt_identity=bad_case):
+                            with mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig):
+                                out_bad = plat.deliver_text("hello", seq_id=61, origin_window=orig, same_window_verifier=prod_verifier)
+                                self.assertEqual((out_bad.pasted, out_bad.clipboard, out_bad.reason), (False, True, "focus_changed"))
+                            rpcs.clear()
+                            details.clear()
+                            res_bad = plat.deferred_paste_deliver(
+                                "hello", orig, seq_id=62, expected_fallback_id=789, shim_instance_id=7,
+                                desktop_session_anchor=anchor, same_window_verifier=prod_verifier,
+                                on_detail=details.append,
+                            )
+                            self.assertEqual(res_bad, ("retry_later", False))
+                            self.assertEqual(details, ["fg_probe_failed"])
+                            self.assertEqual(rpcs, [])
+
+                    # Valid empty / unselected agentId MUST still be classified as session_conflict (real leave)
+                    acct_path.write_text(saved_acct, encoding="utf-8")
+                    for empty_val in ({"agentId": None}, {"agentId": ""}):
+                        _write_kblob(persist, sel_key, empty_val)
+                        with mock.patch.object(plat, "_query_paste_foreground_window", return_value=orig):
+                            out_emp = plat.deliver_text("hello", seq_id=63, origin_window=orig, same_window_verifier=prod_verifier)
+                            self.assertEqual((out_emp.pasted, out_emp.clipboard, out_emp.reason), (False, True, "session_conflict"))
+                        rpcs.clear()
+                        details.clear()
+                        res_emp = plat.deferred_paste_deliver(
+                            "hello", orig, seq_id=64, expected_fallback_id=789, shim_instance_id=7,
+                            desktop_session_anchor=anchor, same_window_verifier=prod_verifier,
+                            on_detail=details.append,
+                        )
+                        self.assertEqual(res_emp, ("aborted", False))
+                        self.assertEqual(details, ["session_conflict"])
+                        self.assertEqual(rpcs, [])
+                finally:
+                    acct_path.write_text(saved_acct, encoding="utf-8")
+                    sel_path.write_text(saved_sel, encoding="utf-8")
+
                 # 3) End-to-end PendingDeliveryMailbox recovery: transient OSError yields retry_later (slot kept alive,
                 #    zero Cmd+V), and once OSError clears the queued Grok Bot item automatically pastes!
                 from agent_voice_input.cancel import CancelToken
@@ -14545,6 +14596,72 @@ class MacOSGrokBotDeferredClipboardTests(unittest.TestCase):
                         self.assertEqual(rpcs[0]["text"], "recover_after_io")
                 finally:
                     mb.close()
+
+                # 3b) P1-R2-1 mailbox recovery: corrupt non-empty agentId keeps BOTH queued Grok Bot items alive
+                #     (zero RPCs, no whole-slot revoke) and delivers both once valid selection is restored!
+                rpcs.clear()
+                mb_logs_c: list[str] = []
+                saw_retry_c = threading.Event()
+                pasted_seqs_c: list[int] = []
+                all_pasted_c = threading.Event()
+                mb_phase_c = {"in_grok": False}
+
+                def _mb_probe_c(_sid: int, **_kw: Any) -> DeferredProbeResult:
+                    if not mb_phase_c["in_grok"]:
+                        return DeferredProbeResult(bundle_id="com.apple.Safari", hwnd=0, app_pid=55, app_instances=0, key_down_count=1, mouse_down_count=1, key_count_available=True)
+                    return DeferredProbeResult(bundle_id="com.anysphere.sand", hwnd=200874, app_pid=47344, app_instances=1, key_down_count=1, mouse_down_count=1, key_count_available=True)
+
+                def _mb_log_c(msg: str) -> None:
+                    mb_logs_c.append(msg)
+                    if "detail=fg_probe_failed" in msg:
+                        saw_retry_c.set()
+
+                def _on_after_c(seq_id: int, _win: ForegroundWindow) -> None:
+                    pasted_seqs_c.append(seq_id)
+                    if len(pasted_seqs_c) == 2:
+                        all_pasted_c.set()
+
+                mb_c = PendingDeliveryMailbox(
+                    platform_kind="macos",
+                    deliver_lock=threading.Lock(),
+                    probe_fn=_mb_probe_c,
+                    deliver_fn=plat.deferred_paste_deliver,
+                    root_cancel_token=CancelToken(),
+                    on_pasted_after=_on_after_c,
+                    log_fn=_mb_log_c,
+                    poll_interval_sec=0.01,
+                    settle_sec=0.0,
+                )
+                try:
+                    _write_kblob(persist, sel_key, {"agentId": "corrupt-not-a-uuid"})
+                    self.assertTrue(
+                        mb_c.enqueue(
+                            origin_win=orig, text="keep_1", seq_id=11, fallback_id=790,
+                            shim_instance_id=7, origin_shim_instance_id=7, timeout_sec=60,
+                            desktop_session_anchor=anchor, same_window_verifier=prod_verifier,
+                        )
+                    )
+                    self.assertTrue(
+                        mb_c.enqueue(
+                            origin_win=orig, text="keep_2", seq_id=12, fallback_id=791,
+                            shim_instance_id=7, origin_shim_instance_id=7, timeout_sec=60,
+                            force_same_slot=True, desktop_session_anchor=anchor, same_window_verifier=prod_verifier,
+                        )
+                    )
+                    mb_phase_c["in_grok"] = True
+                    mb_c.wake()
+                    self.assertTrue(saw_retry_c.wait(timeout=3.0))
+                    self.assertEqual(mb_c.pending_count(), 2)
+                    self.assertEqual(rpcs, [])
+                    # Restore valid selection -> both queued items paste automatically
+                    sel_path.write_text(saved_sel, encoding="utf-8")
+                    mb_c.wake()
+                    self.assertTrue(all_pasted_c.wait(timeout=3.0))
+                    self.assertEqual(mb_c.pending_count(), 0)
+                    self.assertEqual([r["text"] for r in rpcs], ["keep_1", "keep_2"])
+                finally:
+                    sel_path.write_text(saved_sel, encoding="utf-8")
+                    mb_c.close()
 
                 # 4) Genuine session switch on disk to uuid_b -> BOTH paths accurately report session_conflict!
                 plat._shim_rpc = lambda req, timeout_sec=5.0, **kw: (  # type: ignore[method-assign]
