@@ -6777,7 +6777,9 @@ class SerialPipelineAndPasteBoundaryTests(unittest.TestCase):
             self.assertEqual(pipe_res.final_text, "CLEAN#1:并行预热语音草稿")
             # Only 1 TCP connection total (reused from prepare_session prewarm)!
             self.assertEqual(srv_pre.accepted_conns, 1)
-            self.assertLessEqual(pipe_res.refined.init_ms if pipe_res.refined else 999, 15)
+            # Windows time.monotonic() (GetTickCount64) has 15.625ms tick granularity;
+            # allow multi-tick CI jitter while staying well below the 250ms cold-init threshold.
+            self.assertLessEqual(pipe_res.refined.init_ms if pipe_res.refined else 999, 80)
 
     def test_pipeline_forwards_ui_language_to_builtin_hotword_filter(self) -> None:
         from agent_voice_input.config import AsrConfig, UiConfig
