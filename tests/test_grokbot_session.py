@@ -1582,9 +1582,10 @@ class TestGrokbotDaemonPipelineAndVerifier(unittest.TestCase):
                 closed_fds: list[int] = []
 
                 def _fake_close(fd: int, _closed: list[int] = closed_fds) -> None:
-                    if fd in _closed:
-                        raise OSError(errno.EBADF, "Bad file descriptor")
+                    already_closed = fd in _closed
                     _closed.append(fd)
+                    if already_closed:
+                        raise OSError(errno.EBADF, "Bad file descriptor")
 
                 with (
                     mock.patch("agent_voice_input.workspace_grokbot.os.open", return_value=4242),
